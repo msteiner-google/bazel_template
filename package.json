@@ -1,0 +1,9 @@
+{
+  "name": "bazel-polyglot-monorepo",
+  "private": true,
+  "packageManager": "pnpm@10.6.5",
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "6.0.3"
+  }
+}

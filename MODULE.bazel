@@ -1,0 +1,136 @@
+module(
+    name = "bazel_template",
+    version = "0.1.0",
+)
+
+# Core Bazel modules
+bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_multirun", version = "0.14.0")
+bazel_dep(name = "rules_pkg", version = "1.4.0")
+
+# -----------------------------------------------------------------------------
+# Rust (rules_rust + crate_universe)
+# -----------------------------------------------------------------------------
+bazel_dep(name = "rules_rust", version = "0.75.0")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(edition = "2024")
+use_repo(rust, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
+
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    manifests = ["//:Cargo.toml"],
+)
+use_repo(crate, "crates")
+
+# -----------------------------------------------------------------------------
+# Python (rules_python)
+# -----------------------------------------------------------------------------
+bazel_dep(name = "rules_python", version = "2.5.2")
+
+rules_python_config = use_extension("@rules_python//python/extensions:config.bzl", "config")
+rules_python_config.explicit_init_py(default = True)
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.toolchain(
+    is_default = True,
+    python_version = "3.14",
+)
+
+pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
+pip.parse(
+    hub_name = "pip_deps",
+    python_version = "3.14",
+    requirements_lock = "//tools/python:requirements_lock.txt",
+)
+use_repo(pip, "pip_deps")
+
+# -----------------------------------------------------------------------------
+# JavaScript / TypeScript / Angular (rules_nodejs + aspect_rules_js + rules_ts)
+# -----------------------------------------------------------------------------
+bazel_dep(name = "rules_nodejs", version = "6.7.7")
+bazel_dep(name = "aspect_rules_js", version = "3.6.1")
+bazel_dep(name = "aspect_rules_ts", version = "3.10.1")
+
+node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node")
+node.toolchain(node_version = "24.22.1")
+
+pnpm = use_extension("@aspect_rules_js//npm:extensions.bzl", "pnpm")
+use_repo(pnpm, "pnpm")
+
+npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")
+npm.npm_translate_lock(
+    name = "npm",
+    data = [
+        "//:package.json",
+        "//:pnpm-workspace.yaml",
+        "//apps/angular_client:package.json",
+        "//libs/ts/api-client:package.json",
+    ],
+    pnpm_lock = "//:pnpm-lock.yaml",
+    verify_node_modules_ignored = "//:.bazelignore",
+)
+use_repo(npm, "npm")
+
+typescript = use_extension("@aspect_rules_ts//ts:extensions.bzl", "typescript")
+typescript.deps(version_from = "//:package.json")
+use_repo(typescript, "npm_typescript")
+
+# -----------------------------------------------------------------------------
+# Container Images (rules_oci)
+# -----------------------------------------------------------------------------
+bazel_dep(name = "rules_oci", version = "2.3.5")
+
+oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
+
+# Distroless C/C++ runtime (Debian 13 / glibc + libgcc) for dynamically-linked Rust binaries
+oci.pull(
+    name = "distroless_cc",
+    digest = "sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd",
+    image = "gcr.io/distroless/cc-debian13",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+)
+
+# Slim Debian base for hermetic rules_python binaries
+oci.pull(
+    name = "debian_slim",
+    digest = "sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+    image = "docker.io/library/debian",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+)
+
+# Nginx Alpine base for serving the compiled Angular SPA
+oci.pull(
+    name = "nginx_alpine",
+    digest = "sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10",
+    image = "docker.io/library/nginx",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+)
+
+use_repo(
+    oci,
+    "debian_slim",
+    "debian_slim_linux_amd64",
+    "debian_slim_linux_arm64",
+    "distroless_cc",
+    "distroless_cc_linux_amd64",
+    "distroless_cc_linux_arm64",
+    "nginx_alpine",
+    "nginx_alpine_linux_amd64",
+    "nginx_alpine_linux_arm64",
+)

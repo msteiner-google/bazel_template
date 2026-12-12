@@ -1,0 +1,29 @@
+# Bazel 9 polyglot monorepo configuration
+
+common --enable_bzlmod
+common --lockfile_mode=update
+
+# Reproducible action environment
+build --incompatible_strict_action_env
+
+# Use shell-script bootstrap for rules_python binaries so containers need no system Python
+build --@rules_python//python/config_settings:bootstrap_impl=script
+
+# Show test errors immediately
+test --test_output=errors
+
+# Stamped builds for versioned OCI image tags:
+#   bazel run --config=stamp --embed_label=v1.0.0 //services/axum_server:push_gar_us
+build:stamp --stamp
+
+# Release / optimized builds
+build:release --compilation_mode=opt
+
+# Default Artifact Registry coordinates (override via CLI flags or user.bazelrc)
+# build --//tools/oci:gar_project=my-gcp-project
+# build --//tools/oci:gar_repo=my-artifact-repo
+# build --//tools/oci:ghcr_owner=my-github-org
+# build --//tools/oci:dockerhub_org=my-dockerhub-org
+
+# Optional local overrides (gitignored)
+try-import %workspace%/user.bazelrc

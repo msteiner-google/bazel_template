@@ -1,0 +1,32 @@
+load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
+
+package(default_visibility = ["//visibility:public"])
+
+# Configurable container registry coordinates.
+# Override on the CLI, e.g.:
+#   bazel run --//tools/oci:gar_project=my-proj --//tools/oci:gar_repo=apps //services/axum_server:push_gar_us
+
+string_flag(
+    name = "gar_project",
+    build_setting_default = "my-gcp-project",
+)
+
+string_flag(
+    name = "gar_repo",
+    build_setting_default = "bazel-template",
+)
+
+string_flag(
+    name = "ghcr_owner",
+    build_setting_default = "my-org",
+)
+
+string_flag(
+    name = "dockerhub_org",
+    build_setting_default = "my-org",
+)
+
+string_flag(
+    name = "registry",
+    build_setting_default = "localhost:5000",
+)

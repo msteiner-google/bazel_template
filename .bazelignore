@@ -1,0 +1,9 @@
+node_modules
+apps/angular_client/node_modules
+apps/angular_client/.angular
+apps/angular_client/dist
+libs/ts/api-client/node_modules
+libs/ts/api-client/dist
+target
+.venv
+__pycache__

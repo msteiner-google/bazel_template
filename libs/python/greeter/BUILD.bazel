@@ -1,0 +1,17 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+py_library(
+    name = "greeter",
+    srcs = [
+        "__init__.py",
+        "greeter.py",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "greeter_test",
+    size = "small",
+    srcs = ["greeter_test.py"],
+    deps = [":greeter"],
+)

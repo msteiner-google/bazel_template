@@ -1,0 +1,48 @@
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+load("//tools/oci:container.bzl", "oci_service_image")
+
+exports_files(["Cargo.toml"])
+
+rust_binary(
+    name = "axum_server",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//libs/rust/greeter",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tokio",
+        "@crates//:tower-http",
+    ],
+)
+
+rust_test(
+    name = "axum_server_test",
+    size = "small",
+    crate = ":axum_server",
+    deps = [
+        "@crates//:tower",
+    ],
+)
+
+pkg_tar(
+    name = "app_layer",
+    srcs = [":axum_server"],
+    package_dir = "/app",
+)
+
+oci_service_image(
+    name = "image",
+    base = "@distroless_cc",
+    entrypoint = ["/app/axum_server"],
+    env = {
+        "HOST": "0.0.0.0",
+        "PORT": "3001",
+    },
+    exposed_ports = ["3001/tcp"],
+    image_name = "axum-server",
+    tars = [":app_layer"],
+)

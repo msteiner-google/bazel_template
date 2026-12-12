@@ -1,0 +1,23 @@
+# Bazel
+/bazel-*
+user.bazelrc
+
+# Rust
+target/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Node / TypeScript / Angular
+node_modules/
+dist/
+.angular/
+*.tsbuildinfo
+
+# OS / Editors
+.DS_Store
+.idea/
+.vscode/
