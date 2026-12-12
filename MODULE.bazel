@@ -7,13 +7,16 @@ module(
 bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "protobuf", version = "33.4")
 bazel_dep(name = "rules_multirun", version = "0.14.0")
 bazel_dep(name = "rules_pkg", version = "1.4.0")
+bazel_dep(name = "rules_proto", version = "7.1.0")
 
 # -----------------------------------------------------------------------------
-# Rust (rules_rust + crate_universe)
+# Rust (rules_rust + crate_universe + rules_rust_prost)
 # -----------------------------------------------------------------------------
 bazel_dep(name = "rules_rust", version = "0.75.0")
+bazel_dep(name = "rules_rust_prost", version = "0.75.0")
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(edition = "2024")
@@ -81,6 +84,9 @@ use_repo(npm, "npm")
 typescript = use_extension("@aspect_rules_ts//ts:extensions.bzl", "typescript")
 typescript.deps(version_from = "//ts:package.json")
 use_repo(typescript, "npm_typescript")
+
+# Register JS/TS Protobuf codegen toolchain (@bufbuild/protoc-gen-es)
+register_toolchains("//bazel/proto:gen_es_toolchain_toolchain")
 
 # -----------------------------------------------------------------------------
 # Container Images (rules_oci)

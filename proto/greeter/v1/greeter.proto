@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package greeter.v1;
+
+// Shared wire contract for health checks across Rust, Python, and TypeScript.
+message HealthResponse {
+  string status = 1;
+  string backend = 2;
+  string language = 3;
+}
+
+// Shared wire contract for greeting payloads across Rust, Python, and TypeScript.
+message Greeting {
+  string message = 1;
+  string backend = 2;
+  string source = 3;
+  uint64 name_length = 4;
+}

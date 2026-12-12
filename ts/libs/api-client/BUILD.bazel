@@ -2,6 +2,7 @@ load("@aspect_rules_js//js:defs.bzl", "js_test")
 load("@aspect_rules_js//npm:defs.bzl", "npm_package")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 load("@npm//:defs.bzl", "npm_link_all_packages")
+load("//bazel/proto:defs.bzl", "ts_proto_bundle")
 
 exports_files(["package.json"])
 
@@ -56,4 +57,40 @@ js_test(
         ":test_lib",
     ],
     entry_point = "dist/index.test.js",
+)
+
+ts_proto_bundle(
+    name = "greeter_proto_js",
+    out = "dist/proto",
+    proto = "//proto/greeter/v1:greeter_js_proto",
+    root_paths = ["proto/greeter/v1"],
+)
+
+ts_project(
+    name = "proto_test_lib",
+    srcs = ["src/proto.test.ts"],
+    declaration = True,
+    out_dir = "dist",
+    root_dir = "src",
+    source_map = True,
+    transpiler = "tsc",
+    tsconfig = ":tsconfig.json",
+    deps = [
+        ":greeter_proto_js",
+        ":node_modules/@types/node",
+        "//ts:node_modules/@bufbuild/protobuf",
+    ],
+)
+
+js_test(
+    name = "greeter_ts_proto_test",
+    size = "small",
+    args = ["--test"],
+    data = [
+        "package.json",
+        ":greeter_proto_js",
+        ":proto_test_lib",
+        "//ts:node_modules/@bufbuild/protobuf",
+    ],
+    entry_point = "dist/proto.test.js",
 )

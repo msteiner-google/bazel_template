@@ -9,8 +9,12 @@ Bazel 9 (Bzlmod) polyglot monorepo supporting **Rust**, **Python**, **TypeScript
 ├── MODULE.bazel                      # Bzlmod toolchains: Rust, Python, Node/TS, OCI
 ├── .bazelrc                          # Common flags, stamping, registry defaults
 ├── bazel/
-│   └── oci/                          # Reusable OCI image + multi-registry push macros
+│   ├── oci/                          # Reusable OCI image + multi-registry push macros
+│   └── proto/                        # JS/TS Protobuf toolchain + ts_proto_bundle macro
 ├── docs/                             # Design and packaging guides
+├── projects/                         # Prescriptive project design docs
+├── proto/
+│   └── greeter/v1/                   # Canonical Proto3 contract -> Rust, Python, and TS codegen
 ├── rust/
 │   ├── Cargo.toml / Cargo.lock       # Rust workspace manifest & lockfile
 │   ├── libs/greeter/                 # Custom Rust crate (called by Axum server)
@@ -28,7 +32,8 @@ Bazel 9 (Bzlmod) polyglot monorepo supporting **Rust**, **Python**, **TypeScript
 ## Build and Test
 
 ```bash
-bazel test //...        # All languages
+bazel test //...        # All languages & proto contracts
+bazel test //proto/...  # Protobuf codegen tests
 bazel test //rust/...   # Rust only
 bazel test //python/... # Python only
 bazel test //ts/...     # TypeScript & Angular only

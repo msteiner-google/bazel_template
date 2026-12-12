@@ -9,6 +9,9 @@ build --incompatible_strict_action_env
 # Use shell-script bootstrap for rules_python binaries so containers need no system Python
 build --@rules_python//python/config_settings:bootstrap_impl=script
 
+# Use official prebuilt protoc from @protobuf (avoids compiling C++ protoc from source)
+build --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
+
 # Show test errors immediately
 test --test_output=errors
 

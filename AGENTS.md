@@ -10,7 +10,11 @@ MODULE.bazel                  # Bzlmod deps, toolchains (Rust, Python, Node/TS),
 .bazelignore                  # Host build dirs ignored by Bazel (node_modules, target, .venv)
 bazel/
   oci/                        # oci_service_image macro, registry presets, string_flag coordinates
-docs/                         # Architecture and packaging guides
+  proto/                      # js_proto_toolchain (@bufbuild/protoc-gen-es) + ts_proto_bundle macro
+docs/                         # Architecture and packaging guides (CLI packaging, Protobuf codegen)
+projects/                     # Prescriptive project design docs targeting this template
+proto/                        # Canonical Proto3 contracts compiled to Rust, Python, and TypeScript
+  greeter/v1/                 # Reference .proto + Rust/Python/TS codegen tests
 rust/
   Cargo.toml / Cargo.lock     # Rust workspace manifest & lockfile (read by crate_universe)
   libs/greeter/               # Custom Rust crate (rust_library + rust_test)
@@ -31,7 +35,8 @@ ts/
 ## Core Commands
 
 ```bash
-bazel test //...                             # Run all Rust, Python, and TS tests + build all images
+bazel test //...                             # Run all Proto, Rust, Python, and TS tests + build all images
+bazel test //proto/...                       # Protobuf codegen & Rust/Python proto tests
 bazel test //rust/...                        # Rust tests & builds only
 bazel test //python/...                      # Python tests & builds only
 bazel test //ts/...                          # TypeScript & Angular tests & builds only
@@ -40,6 +45,15 @@ bazel run //rust/services/axum_server        # Rust server on http://localhost:3
 bazel run //python/services/fastapi_server   # Python server on http://localhost:8001
 bazel run //ts/apps/angular_client:serve     # Angular dev server on http://localhost:4200
 ```
+
+## Protobuf Contracts (`proto/`)
+
+### How it works
+- `MODULE.bazel` registers `protobuf` (`33.4`), `rules_proto` (`7.1.0`), `rules_rust_prost` (`0.75.0`), and `//bazel/proto:gen_es_toolchain_toolchain` (`@bufbuild/protoc-gen-es` `2.17.0` + `@bufbuild/protobuf` `2.17.0`).
+- `.bazelrc` enables `--@protobuf//bazel/toolchains:prefer_prebuilt_protoc` for version-matched prebuilt `protoc`.
+- `proto/<domain>/v1/BUILD.bazel` defines `proto_library`, `rust_prost_library` (`@rules_rust_prost//:defs.bzl`), `py_proto_library` (`@protobuf//bazel:py_proto_library.bzl`), and `js_library(deps = [":<name>_proto"])`.
+- **Rust crate name gotcha**: `rust_prost_library` names the Rust crate after the `proto_library` target (`use greeter_proto::greeter::v1::Greeting;`), not the `rust_prost_library` target name.
+- **TypeScript consumption**: Because Node ESM resolves `@bufbuild/protobuf` from parent directories (`ts/node_modules`), consume `js_library` proto targets inside `//ts/...` via `ts_proto_bundle` from `//bazel/proto:defs.bzl` (see `ts/libs/api-client/BUILD.bazel` and `docs/protobuf-codegen-in-bazel.md`).
 
 ## Rust (`rules_rust` + `crate_universe`)
 
