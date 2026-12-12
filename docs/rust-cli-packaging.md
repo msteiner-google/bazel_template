@@ -72,9 +72,9 @@ Use Bazel (Option B) for internal dev builds, tests, and static Linux server/CLI
 Works on any platform with a Rust toolchain installed.
 
 1. Add publishing metadata (`version`, `license`, `description`, `repository`) to the CLI crate's `Cargo.toml`.
-2. Any internal workspace dependency (such as `libs/rust/greeter`) must specify both `path` and `version`:
+2. Any internal workspace dependency (such as `rust/libs/greeter`) must specify both `path` and `version`:
    ```toml
-   greeter = { path = "../../libs/rust/greeter", version = "0.1.0" }
+   greeter = { path = "../../libs/greeter", version = "0.1.0" }
    ```
 3. Publish internal library crates first, then the CLI crate, to crates.io or a private Cargo registry (e.g., sparse HTTP registry, JFrog Artifactory, Cloudsmith, or GCP Artifact Registry / internal mirror).
 

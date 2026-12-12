@@ -1,9 +1,11 @@
 node_modules
-apps/angular_client/node_modules
-apps/angular_client/.angular
-apps/angular_client/dist
-libs/ts/api-client/node_modules
-libs/ts/api-client/dist
+ts/node_modules
+ts/apps/angular_client/node_modules
+ts/apps/angular_client/.angular
+ts/apps/angular_client/dist
+ts/libs/api-client/node_modules
+ts/libs/api-client/dist
+rust/target
 target
 .venv
 __pycache__

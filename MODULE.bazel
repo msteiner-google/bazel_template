@@ -24,8 +24,8 @@ register_toolchains("@rust_toolchains//:all")
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
 crate.from_cargo(
     name = "crates",
-    cargo_lockfile = "//:Cargo.lock",
-    manifests = ["//:Cargo.toml"],
+    cargo_lockfile = "//rust:Cargo.lock",
+    manifests = ["//rust:Cargo.toml"],
 )
 use_repo(crate, "crates")
 
@@ -47,7 +47,7 @@ pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
 pip.parse(
     hub_name = "pip_deps",
     python_version = "3.14",
-    requirements_lock = "//tools/python:requirements_lock.txt",
+    requirements_lock = "//python:requirements_lock.txt",
 )
 use_repo(pip, "pip_deps")
 
@@ -68,18 +68,18 @@ npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")
 npm.npm_translate_lock(
     name = "npm",
     data = [
-        "//:package.json",
-        "//:pnpm-workspace.yaml",
-        "//apps/angular_client:package.json",
-        "//libs/ts/api-client:package.json",
+        "//ts:package.json",
+        "//ts:pnpm-workspace.yaml",
+        "//ts/apps/angular_client:package.json",
+        "//ts/libs/api-client:package.json",
     ],
-    pnpm_lock = "//:pnpm-lock.yaml",
+    pnpm_lock = "//ts:pnpm-lock.yaml",
     verify_node_modules_ignored = "//:.bazelignore",
 )
 use_repo(npm, "npm")
 
 typescript = use_extension("@aspect_rules_ts//ts:extensions.bzl", "typescript")
-typescript.deps(version_from = "//:package.json")
+typescript.deps(version_from = "//ts:package.json")
 use_repo(typescript, "npm_typescript")
 
 # -----------------------------------------------------------------------------

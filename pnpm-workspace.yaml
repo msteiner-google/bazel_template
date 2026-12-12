@@ -1,5 +1,0 @@
-packages:
-  - "libs/ts/*"
-  - "apps/*"
-
-onlyBuiltDependencies: []

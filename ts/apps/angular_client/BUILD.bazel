@@ -1,0 +1,82 @@
+load("@npm//:defs.bzl", "npm_link_all_packages")
+load("@npm//ts/apps/angular_client:@angular/cli/package_json.bzl", ng_bin = "bin")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("//bazel/oci:container.bzl", "oci_service_image")
+
+exports_files(["package.json"])
+
+npm_link_all_packages(name = "node_modules")
+
+_APP_DEPS = [
+    ":node_modules/@angular/build",
+    ":node_modules/@angular/cli",
+    ":node_modules/@angular/common",
+    ":node_modules/@angular/compiler",
+    ":node_modules/@angular/compiler-cli",
+    ":node_modules/@angular/core",
+    ":node_modules/@angular/forms",
+    ":node_modules/@angular/platform-browser",
+    ":node_modules/@polyglot/api-client",
+    ":node_modules/rxjs",
+    ":node_modules/tslib",
+    ":node_modules/typescript",
+    ":node_modules/zone.js",
+]
+
+_APP_SRCS = [
+    "angular.json",
+    "package.json",
+    "tsconfig.app.json",
+    "tsconfig.json",
+] + glob(["src/**/*"])
+
+ng_bin.ng(
+    name = "dist",
+    srcs = _APP_SRCS + _APP_DEPS,
+    args = [
+        "build",
+        "--configuration=production",
+        "--output-path=dist/angular-client",
+    ],
+    chdir = package_name(),
+    out_dirs = ["dist/angular-client/browser"],
+    visibility = ["//visibility:public"],
+)
+
+ng_bin.ng_binary(
+    name = "serve",
+    args = [
+        "serve",
+        "--host=0.0.0.0",
+        "--port=4200",
+    ],
+    chdir = package_name(),
+    data = _APP_SRCS + _APP_DEPS,
+)
+
+pkg_tar(
+    name = "html_layer",
+    srcs = [":dist"],
+    package_dir = "/usr/share/nginx/html",
+    strip_prefix = "dist/angular-client/browser",
+)
+
+pkg_tar(
+    name = "nginx_conf_layer",
+    srcs = ["nginx.conf"],
+    package_dir = "/etc/nginx/conf.d",
+    remap_paths = {
+        "nginx.conf": "default.conf",
+    },
+)
+
+oci_service_image(
+    name = "image",
+    base = "@nginx_alpine",
+    exposed_ports = ["8080/tcp"],
+    image_name = "angular-client",
+    tars = [
+        ":html_layer",
+        ":nginx_conf_layer",
+    ],
+)
