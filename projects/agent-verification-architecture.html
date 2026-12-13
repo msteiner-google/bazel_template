@@ -1,0 +1,1831 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Making AI Agents Provably Safer: Plain-English Guide</title>
+  <style>
+    /* Palette: Cloud Canvas (light) + Slate Noir (dark) from no-slop-ui/references/colour-palettes.md */
+    :root {
+      --background: #fafafa;
+      --surface: #ffffff;
+      --surface-subtle: #f4f4f5;
+      --border: #e4e4e7;
+      --border-strong: #d4d4d8;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --primary: #2563eb;
+      --primary-soft: #eff6ff;
+      --primary-border: #bfdbfe;
+      --secondary: #7c3aed;
+      --secondary-soft: #f5f3ff;
+      --accent: #dc2626;
+      --accent-soft: #fef2f2;
+      --accent-border: #fecaca;
+      --success: #15803d;
+      --success-soft: #f0fdf4;
+      --success-border: #bbf7d0;
+      --warning: #b45309;
+      --warning-soft: #fffbeb;
+      --warning-border: #fde68a;
+      --code-bg: #0f172a;
+      --code-text: #f1f5f9;
+      --ring: #2563eb;
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sidebar-w: 256px;
+    }
+
+    [data-theme="dark"] {
+      --background: #0f172a;
+      --surface: #1e293b;
+      --surface-subtle: #162032;
+      --border: #334155;
+      --border-strong: #475569;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --primary: #38bdf8;
+      --primary-soft: #0c243b;
+      --primary-border: #0369a1;
+      --secondary: #818cf8;
+      --secondary-soft: #1e1b4b;
+      --accent: #fb923c;
+      --accent-soft: #431407;
+      --accent-border: #9a3412;
+      --success: #4ade80;
+      --success-soft: #052e16;
+      --success-border: #166534;
+      --warning: #fbbf24;
+      --warning-soft: #451a03;
+      --warning-border: #92400e;
+      --code-bg: #020617;
+      --code-text: #f1f5f9;
+      --ring: #38bdf8;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--background);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* App Shell */
+    .shell { display: flex; min-height: 100vh; }
+
+    .sidebar {
+      width: var(--sidebar-w);
+      flex-shrink: 0;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      display: flex;
+      flex-direction: column;
+      z-index: 20;
+    }
+
+    .sidebar-header {
+      padding: 20px 16px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .sidebar-title { font-size: 15px; font-weight: 700; margin: 0; color: var(--text); }
+    .sidebar-sub { font-size: 12px; color: var(--text-muted); margin: 4px 0 0; }
+
+    .nav-list {
+      padding: 12px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex: 1;
+      overflow-y: auto;
+    }
+    .nav-btn {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      padding: 10px 12px;
+      cursor: pointer;
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 500;
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      transition: background-color 150ms ease, color 150ms ease;
+    }
+    .nav-btn:hover { background: var(--surface-subtle); color: var(--text); }
+    .nav-btn.active {
+      background: var(--primary-soft);
+      color: var(--primary);
+      font-weight: 600;
+      border-color: var(--primary-border);
+    }
+    .nav-btn:focus-visible,
+    .btn:focus-visible,
+    .tab:focus-visible,
+    .layer-item:focus-visible,
+    .pipe-btn:focus-visible,
+    .tree-btn:focus-visible {
+      outline: 2px solid var(--ring);
+      outline-offset: 2px;
+    }
+    .nav-num { font-family: var(--font-mono); font-size: 12px; opacity: 0.75; width: 16px; flex-shrink: 0; }
+
+    .sidebar-footer {
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .key-hint { font-size: 12px; color: var(--text-muted); }
+
+    /* Mobile topbar */
+    .mobile-bar {
+      display: none;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 16px;
+      position: sticky;
+      top: 0;
+      z-index: 30;
+    }
+    .mobile-bar-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .mobile-nav { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+    .mobile-nav .nav-btn { width: auto; white-space: nowrap; padding: 6px 10px; font-size: 13px; }
+
+    /* Main Content */
+    .content {
+      margin-left: var(--sidebar-w);
+      flex: 1;
+      min-width: 0;
+      padding: 32px;
+      max-width: calc(var(--sidebar-w) + 1040px);
+    }
+
+    @media (max-width: 920px) {
+      .sidebar { display: none; }
+      .mobile-bar { display: block; }
+      .content { margin-left: 0; padding: 20px 16px 32px; max-width: 100%; }
+    }
+
+    .view { display: none; }
+    .view.active { display: block; }
+
+    /* Typography */
+    h1 { font-size: 26px; line-height: 1.25; letter-spacing: -0.02em; margin: 0 0 10px; font-weight: 700; }
+    h2 { font-size: 18px; line-height: 1.3; margin: 0 0 8px; font-weight: 700; }
+    h3 { font-size: 15px; line-height: 1.35; margin: 0 0 6px; font-weight: 600; }
+    p { margin: 0 0 12px; }
+    .lead { color: var(--text-muted); font-size: 15.5px; max-width: 74ch; margin-bottom: 24px; }
+    .muted { color: var(--text-muted); font-size: 13.5px; }
+
+    /* Panels & Grids */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 20px;
+      margin-bottom: 24px;
+    }
+    .divider { border: 0; border-top: 1px solid var(--border); margin: 18px 0; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
+    .grid-split { display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: 20px; align-items: start; }
+    .grid-2 > *, .grid-split > * { min-width: 0; }
+    @media (max-width: 1080px) {
+      .grid-2, .grid-split { grid-template-columns: minmax(0, 1fr); }
+    }
+
+    .callout {
+      border-left: 3px solid var(--primary);
+      background: var(--primary-soft);
+      padding: 12px 14px;
+      border-radius: 0 6px 6px 0;
+      margin-bottom: 16px;
+      font-size: 14px;
+    }
+
+    /* Controls & Buttons */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+    .btn-group { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .btn {
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      font-weight: 600;
+      padding: 7px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--surface-subtle); border-color: var(--primary); }
+    .btn.primary { background: var(--primary); border-color: var(--primary); color: #ffffff; }
+    [data-theme="dark"] .btn.primary { color: #0f172a; }
+    .btn.primary:hover:not(:disabled) { opacity: 0.9; }
+    .btn.active-danger { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .btn.active-success { background: var(--success-soft); border-color: var(--success); color: var(--success); }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    /* Tags */
+    .tag {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .tag.ok { background: var(--success-soft); border-color: var(--success-border); color: var(--success); }
+    .tag.warn { background: var(--warning-soft); border-color: var(--warning-border); color: var(--warning); }
+    .tag.fail { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+    .tag.info { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary); }
+
+    /* Status Notice Bar */
+    .status-bar {
+      padding: 12px 16px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      margin-bottom: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 14px;
+    }
+    .status-bar.ok { background: var(--success-soft); border-color: var(--success-border); color: var(--success); }
+    .status-bar.warn { background: var(--warning-soft); border-color: var(--warning-border); color: var(--warning); }
+    .status-bar.fail { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      gap: 4px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+      overflow-x: auto;
+    }
+    .tab {
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 600;
+      padding: 8px 14px;
+      margin-bottom: -1px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 150ms ease, border-color 150ms ease;
+    }
+    .tab:hover { color: var(--text); }
+    .tab.active { color: var(--primary); border-bottom-color: var(--primary); }
+
+    /* Code */
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+    }
+    code {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      background: var(--surface-subtle);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    pre code { background: transparent; padding: 0; font-size: inherit; }
+    .hl-bad {
+      display: block;
+      background: rgba(220, 38, 38, 0.24);
+      border-left: 3px solid #ef4444;
+      margin: 0 -16px;
+      padding: 0 16px;
+    }
+    .hl-good {
+      display: block;
+      background: rgba(21, 128, 61, 0.26);
+      border-left: 3px solid #22c55e;
+      margin: 0 -16px;
+      padding: 0 16px;
+    }
+
+    /* 3-Layer Stack */
+    .layer-list { display: flex; flex-direction: column; gap: 8px; }
+    .layer-item {
+      width: 100%;
+      text-align: left;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px 14px;
+      cursor: pointer;
+      color: var(--text);
+      font-family: var(--font-sans);
+      transition: background-color 150ms ease, border-color 150ms ease;
+    }
+    .layer-item:hover { border-color: var(--border-strong); }
+    .layer-item.active { background: var(--primary-soft); border-color: var(--primary); }
+    .layer-item-title { font-size: 14.5px; font-weight: 700; margin: 5px 0 3px; display: block; }
+    .layer-item-desc { font-size: 13px; color: var(--text-muted); display: block; }
+    .flow-sep { font-size: 12px; color: var(--text-muted); padding-left: 14px; }
+
+    /* Diagrams & Trace */
+    .diagram-box {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      overflow-x: auto;
+    }
+    .trace-box {
+      margin-top: 12px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      max-height: 135px;
+      overflow-y: auto;
+      color: var(--text-muted);
+    }
+    .trace-box .err { color: var(--accent); font-weight: 700; }
+    .trace-box .ok { color: var(--success); font-weight: 700; }
+
+    /* Checkboxes */
+    .check-list { display: flex; flex-direction: column; gap: 8px; }
+    .check-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      cursor: pointer;
+    }
+    .check-row input {
+      margin-top: 3px;
+      width: 16px;
+      height: 16px;
+      accent-color: var(--primary);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .check-row strong { font-size: 13.5px; display: block; }
+    .check-row span { font-size: 12.5px; color: var(--text-muted); display: block; margin-top: 2px; }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font-size: 12px; font-weight: 600; color: var(--text-muted); background: var(--surface-subtle); }
+    tbody tr:hover td { background: var(--surface-subtle); }
+
+    /* Pipeline Steps */
+    .pipe-list { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; margin-bottom: 16px; }
+    @media (max-width: 960px) { .pipe-list { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { .pipe-list { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .pipe-btn {
+      text-align: left;
+      padding: 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--text);
+      cursor: pointer;
+      font-family: var(--font-sans);
+      transition: background-color 150ms ease, border-color 150ms ease;
+    }
+    .pipe-btn.active { background: var(--primary-soft); border-color: var(--primary); }
+    .pipe-btn strong { display: block; font-size: 13px; }
+    .pipe-btn span { display: block; font-size: 11.5px; font-family: var(--font-mono); color: var(--text-muted); margin-top: 2px; word-break: break-all; }
+
+    /* Repo Tree */
+    .tree-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .tree-btn {
+      width: 100%;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+      padding: 9px 11px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.35;
+      cursor: pointer;
+      text-align: left;
+      overflow-wrap: anywhere;
+      transition: background-color 150ms ease, border-color 150ms ease;
+    }
+    .tree-btn:hover { border-color: var(--border-strong); }
+    .tree-btn.active { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); font-weight: 600; }
+    .tree-path { display: block; width: 100%; overflow-wrap: anywhere; }
+    h3 code { overflow-wrap: anywhere; }
+
+    /* Footer Pager */
+    .pager {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      margin-top: 8px;
+    }
+
+    ul.clean-list { margin: 0 0 12px; padding-left: 18px; }
+    ul.clean-list li { margin-bottom: 6px; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <!-- Mobile Navigation -->
+  <div class="mobile-bar">
+    <div class="mobile-bar-top">
+      <div>
+        <div class="sidebar-title">Safer AI Agents</div>
+        <div class="sidebar-sub">ADK &amp; LangGraph verification guide</div>
+      </div>
+      <button class="btn" id="themeToggleMobile" type="button">Theme</button>
+    </div>
+    <nav class="mobile-nav" aria-label="Sections">
+      <button class="nav-btn active" data-view="overview" type="button">1. Big Idea</button>
+      <button class="nav-btn" data-view="simulator" type="button">2. Live Bug Demo</button>
+      <button class="nav-btn" data-view="python" type="button">3. Custom Python &amp; Locks</button>
+      <button class="nav-btn" data-view="receipts" type="button">4. Receipt Lab</button>
+      <button class="nav-btn" data-view="codehealth" type="button">5. CodeHealth</button>
+    </nav>
+  </div>
+
+  <div class="shell">
+    <!-- Fixed Desktop Sidebar -->
+    <aside class="sidebar" aria-label="Guide navigation">
+      <div class="sidebar-header">
+        <div class="sidebar-title">Safer AI Agents</div>
+        <div class="sidebar-sub">Petri-Net Z3 + Anneal model</div>
+      </div>
+
+      <nav class="nav-list" id="sidebarNav">
+        <button class="nav-btn active" data-view="overview" type="button">
+          <span class="nav-num">1</span><span>The Big Idea</span>
+        </button>
+        <button class="nav-btn" data-view="simulator" type="button">
+          <span class="nav-num">2</span><span>Live Bug Demo</span>
+        </button>
+        <button class="nav-btn" data-view="python" type="button">
+          <span class="nav-num">3</span><span>Custom Python &amp; Locks</span>
+        </button>
+        <button class="nav-btn" data-view="receipts" type="button">
+          <span class="nav-num">4</span><span>Receipts &amp; Fire Drills</span>
+        </button>
+        <button class="nav-btn" data-view="codehealth" type="button">
+          <span class="nav-num">5</span><span>CodeHealth &amp; Frameworks</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <span class="key-hint">Press 1 to 5</span>
+        <button class="btn" id="themeToggle" type="button">Dark</button>
+      </div>
+    </aside>
+
+    <!-- Main Focused Content Pane -->
+    <main class="content">
+
+      <!-- VIEW 1: THE BIG IDEA -->
+      <section class="view active" id="view-overview">
+        <h1>You cannot prove an LLM is smart, but you can prove it cannot break your rules</h1>
+        <p class="lead">
+          AI agents built with Google ADK or LangGraph are great at open-ended reasoning, yet hard to trust around real actions
+          like issuing refunds, editing databases, or running parallel retries. Prompts like "only refund once" are wishes, not guarantees.
+          This design checks your <strong>existing vanilla ADK or LangGraph code automatically</strong> with zero runtime lock-in and zero annotations inside your agent source files.
+        </p>
+
+        <div class="panel">
+          <h2>Where the two ideas come from (30-second primer)</h2>
+          <div class="grid-2">
+            <div>
+              <h3>1. Workflow diagrams + Z3 math checker (inspired by <code>adk-libpetri</code>)</h3>
+              <p class="muted">
+                <strong>What it is:</strong> A <em>Petri net</em> is a simple diagram of bowls (holding counts of tokens) and steps that move tokens between bowls.
+                <code>codehealth</code> reads your normal ADK or LangGraph source files using its built-in static code parser (<code>tree-sitter</code>), translates them into this diagram automatically, and asks an embedded statically-linked math checker (<em>Z3</em>) to try to break your rules.
+              </p>
+              <p class="muted" style="margin:0;">
+                <strong>Key benefit:</strong> Teams do <strong>not</strong> need to switch their runtime to <code>adk-libpetri</code>. Your repo stays 100% vanilla ADK or LangGraph.
+              </p>
+            </div>
+            <div>
+              <h3>2. Separate rules &amp; honest receipts (inspired by <code>google/anneal</code>)</h3>
+              <p class="muted">
+                <strong>What it is:</strong> Google's Rust verifier (<code>google/anneal</code>) is built around one lesson: a green CI checkmark is dangerous if a refactor silently weakens a rule or skips a check.
+              </p>
+              <p class="muted" style="margin:0;">
+                <strong>Why we borrow it:</strong> Safety rules live in a separate file outside agent code (<code>--spec policy.yaml</code>), critical policy checks live in a tiny locked safety folder (<code>policy/</code> or <code>trusted/</code>, also called a Trusted Computing Base or TCB), every run prints an honest receipt (<code>proved</code> vs. <code>assumed</code> vs. <code>tainted</code>), and CI runs "fire drills" (intentionally broken test cases) to prove broken guards get blocked.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>How the three layers work together</h2>
+          <p class="muted" style="margin-bottom:16px;">Click each layer on the left to inspect its job and example.</p>
+          <div class="grid-split">
+            <div class="layer-list" id="layerList">
+              <button class="layer-item active" data-layer="untrusted" type="button">
+                <span class="tag warn">Unpredictable</span>
+                <span class="layer-item-title">1. The LLM &amp; Agent Code</span>
+                <span class="layer-item-desc">100% vanilla ADK or LangGraph. Z3 assumes the LLM could pick any allowed branch.</span>
+              </button>
+              <div class="flow-sep">read statically (without running your code) into</div>
+              <button class="layer-item" data-layer="petri" type="button">
+                <span class="tag info">Checked Before Deploy</span>
+                <span class="layer-item-title">2. Shared Workflow Diagram + Z3 Checker</span>
+                <span class="layer-item-desc">Checks loops, single commits, routing fallbacks, state races, and custom Python functions.</span>
+              </button>
+              <div class="flow-sep">audited alongside</div>
+              <button class="layer-item" data-layer="tcb" type="button">
+                <span class="tag ok">Locked Folder + Rules File</span>
+                <span class="layer-item-title">3. Locked Safety Folder &amp; Receipt</span>
+                <span class="layer-item-desc">Small folder of plain rules (no LLM or network imports), separate rules file, and honest receipts.</span>
+              </button>
+            </div>
+            <div id="layerDetail"></div>
+          </div>
+        </div>
+
+        <div class="pager">
+          <span class="muted">Page 1 of 5</span>
+          <button class="btn primary" data-goto="simulator" type="button">Next: See a Live Bug Demo</button>
+        </div>
+      </section>
+
+      <!-- VIEW 2: LIVE BUG DEMO -->
+      <section class="view" id="view-simulator">
+        <h1>Why "check before acting" fails, and how a single ticket fixes it</h1>
+        <p class="lead">
+          Suppose two parallel branches in your agent race to answer faster, and whichever finishes first sends a refund.
+          Try both designs below to see a real concurrency bug that unit tests usually miss, and how Z3 finds the exact failing steps in milliseconds.
+        </p>
+
+        <div class="panel">
+          <div class="callout">
+            <strong>How to read this diagram:</strong> Circles hold tokens (dots). Squares are steps that can run when every incoming circle has a dot.
+            Click <strong>Watch Bug Happen</strong> first, then switch to <strong>Safe Design</strong> and click it again.
+          </div>
+
+          <div class="toolbar">
+            <div class="btn-group">
+              <button class="btn active-danger" id="modeNaive" type="button">Buggy Design: Check "not sent yet"</button>
+              <button class="btn" id="modePermit" type="button">Safe Design: Require 1 Ticket</button>
+            </div>
+            <div class="btn-group">
+              <button class="btn primary" id="btnReplay" type="button">Watch Bug Happen</button>
+              <button class="btn" id="btnReset" type="button">Reset</button>
+            </div>
+          </div>
+
+          <div id="simStatus" class="status-bar warn"></div>
+
+          <div class="grid-2">
+            <div>
+              <div class="diagram-box">
+                <svg id="petriSvg" viewBox="0 0 640 300" width="100%" height="auto" role="img" aria-label="Interactive workflow race diagram"></svg>
+              </div>
+              <div style="margin-top:12px;">
+                <div class="muted" style="margin-bottom:6px;font-weight:600;">Or step through manually (local simulation):</div>
+                <div class="btn-group" id="fireControls"></div>
+              </div>
+              <div class="trace-box" id="traceLog" aria-live="polite"></div>
+            </div>
+
+            <div>
+              <h3 id="yamlHeading">Rule file &amp; generated diagram model</h3>
+              <pre id="simYaml"></pre>
+              <hr class="divider" />
+              <p id="simNote" style="font-size:14px;margin:0;"></p>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>Five everyday agent bugs Z3 catches automatically</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Everyday Bug</th>
+                  <th>How the Checker Stops It</th>
+                  <th>Why Normal Tests Usually Miss It</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>User hits Stop, then sends a new message</strong></td>
+                  <td>Only 1 turn ticket exists per session. Late work from an aborted turn drains before the next turn begins.</td>
+                  <td>Only happens under specific cancel timing that unit tests rarely simulate.</td>
+                </tr>
+                <tr>
+                  <td><strong>Agent loops forever retrying a failing tool</strong></td>
+                  <td>Finite retry budget (<code>max_iterations</code> / <code>recursion_limit</code>) proved mathematically to terminate.</td>
+                  <td>Prompts saying "try at most 3 times" get ignored when models confuse error messages.</td>
+                </tr>
+                <tr>
+                  <td><strong>LLM invents a route name that does not exist</strong></td>
+                  <td>Every conditional router requires an explicit fallback path to a typed error state.</td>
+                  <td>Happy-path tests only mock valid route names.</td>
+                </tr>
+                <tr>
+                  <td><strong>Two parallel branches both charge or write</strong></td>
+                  <td>Requires the write to sit after a merge step (join), hold a single-use ticket, or use a verified lock or documented exception.</td>
+                  <td>Two async calls overlapping in flight rarely collide during fast mocked unit tests.</td>
+                </tr>
+                <tr>
+                  <td><strong>Parallel branches overwrite each other's state</strong></td>
+                  <td>Checks that parallel branches write to different <code>State</code> keys (or only append/merge in an order-independent way in LangGraph) and never race on ADK <code>Session.state</code>.</td>
+                  <td>Last-writer-wins bugs silently drop data without raising exceptions.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="pager">
+          <button class="btn" data-goto="overview" type="button">Previous: The Big Idea</button>
+          <span class="muted">Page 2 of 5</span>
+          <button class="btn primary" data-goto="python" type="button">Next: Custom Python &amp; Locks</button>
+        </div>
+      </section>
+
+      <!-- VIEW 3: CUSTOM PYTHON FUNCTIONS & HAND-WRITTEN LOCKS -->
+      <section class="view" id="view-python">
+        <h1>Handling custom Python functions and hand-written async locks</h1>
+        <p class="lead">
+          Real ADK and LangGraph workflows are not just clean diagrams: they contain custom Python functions for routing, retries, API calls, and hand-written <code>asyncio.Lock</code> guards.
+          Here is how our code-to-diagram translator inspects custom Python code <strong>without</strong> false alarms on real locks and <strong>without</strong> blindly trusting broken code.
+        </p>
+
+        <div class="panel">
+          <div class="tabs" id="pyTabs" role="tablist">
+            <button class="tab active" data-py="locks" type="button" role="tab">1. Hand-Written Async Locks (No False Alarms)</button>
+            <button class="tab" data-py="routers" type="button" role="tab">2. Custom Python Routing Functions</button>
+            <button class="tab" data-py="nodes" type="button" role="tab">3. Custom Workflow Nodes (Hidden Loops / Gather)</button>
+            <button class="tab" data-py="opaque" type="button" role="tab">4. Unreadable Functions (Documented Exceptions)</button>
+          </div>
+          <div id="pyBody"></div>
+        </div>
+
+        <div class="panel">
+          <h2>How a hand-written lock flows from code to receipt</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>What the Engineer Wrote</th>
+                  <th>What the Code-to-Diagram Translator Does</th>
+                  <th>What Appears in the Receipt</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>No lock</strong> on parallel branches calling <code>issue_refund</code></td>
+                  <td>Adds no ticket -> Z3 tests overlapping runs -> finds a double-refund sequence</td>
+                  <td><span class="tag fail">FAILED</span> Exact steps showing 2 refunds</td>
+                </tr>
+                <tr>
+                  <td><strong>Buggy local lock</strong> (<code>lock = asyncio.Lock()</code> inside the tool function)</td>
+                  <td>Spots that it is created fresh per call (protects nothing) -> <strong>rejects it</strong> and adds no ticket</td>
+                  <td><span class="tag fail">VIOLATED</span> Real bug caught, not silenced</td>
+                </tr>
+                <tr>
+                  <td><strong>Plain shared lock alone</strong> (no per-turn committed flag inside the lock)</td>
+                  <td>Modeled only as a reusable mutex (serializes calls, does NOT block a second sequential call)</td>
+                  <td><span class="tag fail">VIOLATED</span> Sequential double-commit still caught</td>
+                </tr>
+                <tr>
+                  <td><strong>Same shared lock + per-turn guard</strong> in <code>policy/guards/</code> (or <code>--spec</code> axiom) + concurrency test</td>
+                  <td>Adds a single-use <code>assumed_permit</code> ticket to the workflow diagram -> Z3 proves the rest of the workflow</td>
+                  <td><span class="tag ok">PROVEN_WITH_ASSUMPTIONS</span> Listed under <code>assumed</code> with backing test</td>
+                </tr>
+                <tr>
+                  <td><strong>Shared lock + per-turn guard</strong> with <em>no</em> concurrency or fire-drill test</td>
+                  <td>Adds the ticket, but flags missing test coverage</td>
+                  <td><span class="tag warn">TAINTED</span> <code>untested_assumed_guard</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Optional <code>adk-libpetri</code> runtime</strong> enforcing the ticket at runtime</td>
+                  <td>Ticket is enforced directly by the running Petri net itself</td>
+                  <td><span class="tag ok">PROVEN</span> Upgrades from <code>assumed</code> to <code>proven</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="pager">
+          <button class="btn" data-goto="simulator" type="button">Previous: Live Bug Demo</button>
+          <span class="muted">Page 3 of 5</span>
+          <button class="btn primary" data-goto="receipts" type="button">Next: Receipts &amp; Fire Drills</button>
+        </div>
+      </section>
+
+      <!-- VIEW 4: RECEIPTS & FIRE DRILLS -->
+      <section class="view" id="view-receipts">
+        <h1>Keeping checks honest with separate rules, receipts, and fire drills</h1>
+        <p class="lead">
+          Borrowing from <code>google/anneal</code>: safety rules live in a separate file outside your agent code (<code>--spec</code>), every run prints an honest receipt showing what was proved vs. assumed vs. skipped, and CI runs fire drills (intentionally broken test cases) to prove broken guards get blocked by default instead of silently passing.
+        </p>
+
+        <div class="panel">
+          <h2>Example rules file (<code>--spec</code>) used to run these proofs</h2>
+          <p class="muted" style="margin-bottom:14px;">
+            Stored outside your agent code (at <code>.codehealth/invariants.yaml</code> or an external org policy repo) so agent refactors cannot delete or weaken a rule. Run it with <code>codehealth verify --repo . --spec .codehealth/invariants.yaml</code>.
+          </p>
+          <div class="grid-split">
+            <div>
+              <h3>What each block checks</h3>
+              <ul class="clean-list">
+                <li><strong>1. <code>boundaries</code>:</strong> Blocks <code>policy/</code> or <code>trusted/</code> from importing agent code, LLMs, dynamic loaders, or raw network/subprocess calls (direct or indirect).</li>
+                <li><strong>2. <code>control_flow</code>:</strong> Tells Z3 to check loops (max 3), single refund per turn, required steps before refund (<code>preceded_by</code>), and parallel state safety.</li>
+                <li><strong>3. <code>mutants</code>:</strong> Points to your fire-drill fixtures; every broken fixture must be rejected.</li>
+                <li><strong>4. <code>axioms</code>:</strong> Documents real Python locks or DB constraints so Z3 avoids false alarms while logging them honestly.</li>
+                <li><strong>5. <code>assumptions</code>:</strong> External facts (API idempotency, IAM limits) copied verbatim into the receipt.</li>
+              </ul>
+            </div>
+            <pre><code>schema_version: "1.0"
+policy_name: "refund-agent-safety"
+framework: "auto"   # ADK (Py/Go/TS/Java) or LangGraph (Py/TS)
+
+# 1. Keep the locked safety folder isolated from LLM &amp; network code
+boundaries:
+  - name: "policy_folder_isolated_from_llm"
+    protected_paths: ["policy/**", "trusted/**"]
+    check_transitive: true
+    forbid_imports_matching:
+      - "agents/**"
+      - "prompts/**"
+      - "google.adk*"
+      - "google.genai*"
+      - "langgraph*"
+      - "importlib*"
+      - "requests*"
+      - "subprocess"
+
+# 2. Rules Z3 checks on the generated workflow diagram
+control_flow:
+  defaults:
+    single_turn_in_flight: true
+    require_unknown_route_fallback: true
+    forbid_shared_state_races: true
+    deadlock_free: true
+  loops:
+    - name: "bounded_clarification_loop_max_3"
+      target: "clarify_user_intent"
+      max_iterations: 3
+  side_effects:
+    - name: "at_most_one_refund_per_turn"
+      tool: "issue_refund"
+      max_executions_per_turn: 1
+      preceded_by: ["verify_refund_policy", "human_approval"]
+
+# 3. Fire drills (broken examples that MUST be rejected)
+mutants:
+  paths: ["policy/mutants/**"]
+  require_all_rejected: true
+
+# 4. Documented exceptions (e.g. shared Python lock + per-turn guard + test)
+axioms:
+  - target: "agents/tools/billing.py:issue_refund"
+    kind: "at_most_once_guard"
+    mechanism: "policy/guards/commit_policy.py:refund_lock (shared asyncio.Lock + per-turn committed flag)"
+    verified_by_test: "tests/test_refund_lock.py::test_parallel_single_commit"
+
+# 5. External assumptions (copied verbatim into receipt.assumed)
+assumptions:
+  - "issue_refund API is idempotent on idempotency_key"
+  - "External IAM caps refund service account at &lt;= $500 per call"</code></pre>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>Interactive receipt lab (see what running that spec produces)</h2>
+          <div class="callout">
+            <strong>Try realistic scenarios:</strong> Toggle locks, custom Python nodes, and deliberate fire drills below to see how the receipt prevents both false alarms and false confidence.
+          </div>
+
+          <div id="gateStatus" class="status-bar ok"></div>
+          <div class="grid-2">
+            <div>
+              <h3>Simulate repo states and CI fire drills (local demo)</h3>
+              <div class="check-list" id="mutantInputs">
+                <label class="check-row">
+                  <input type="checkbox" id="scenSharedLock" checked />
+                  <div>
+                    <strong>Valid shared lock + per-turn guard in <code>policy/guards/</code> (with test)</strong>
+                    <span>Avoids a Z3 false alarm honestly by logging the guard under <code>assumed</code>.</span>
+                  </div>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="mutLocalLock" />
+                  <div>
+                    <strong>Bug: Function-local <code>asyncio.Lock()</code> inside tool</strong>
+                    <span>Every call creates a new lock. The code parser refuses to add a ticket -> Z3 catches the race!</span>
+                  </div>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="mutBoundary" />
+                  <div>
+                    <strong>Fire drill: <code>policy/</code> imports agent or network code</strong>
+                    <span>Breaks the one-way wall (caught across direct and indirect imports in all 9 languages, including <code>importlib</code> and <code>requests</code>).</span>
+                  </div>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="mutOpaque" />
+                  <div>
+                    <strong>Unreadable custom Python node (no documented exception)</strong>
+                    <span>Node uses dynamic dispatch or <code>create_task</code>. Marked <code>unverified</code> + <code>TAINTED</code> instead of guessing.</span>
+                  </div>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="mutNoZ3" />
+                  <div>
+                    <strong>Shortcut: Run without Z3 installed</strong>
+                    <span>Receipt marks itself <code>TAINTED</code> instead of faking a green pass.</span>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+                <h3 style="margin:0;">Live receipt (<code>agent-verification-receipt.json</code>)</h3>
+                <span id="receiptTag" class="tag ok">PROVEN_WITH_ASSUMPTIONS</span>
+              </div>
+              <pre id="receiptJson"></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>Where each file lives (zero annotations inside <code>agents/</code>)</h2>
+          <p class="muted" style="margin-bottom:12px;">Click any path to see who edits it and how it stays decoupled from verification tooling.</p>
+          <div class="callout">
+            <strong>Automated checkup &amp; setup:</strong> <code>/codehealth doctor</code> checks whether you have a rules file (<code>--spec</code>), a locked <code>policy/</code> or <code>trusted/</code> folder, starter guards/fire drills, trace logs, and Z3 installed. Anything missing can be scaffolded for you by <code>/codehealth setup</code> (generating a pre-filled <code>.codehealth/invariants.yaml</code> and optionally creating <code>policy/</code> or <code>trusted/</code> + <code>CODEOWNERS</code> after you confirm).
+          </div>
+          <div class="grid-split">
+            <div class="tree-list" id="repoTree"></div>
+            <div id="repoDetail"></div>
+          </div>
+        </div>
+
+        <div class="pager">
+          <button class="btn" data-goto="python" type="button">Previous: Custom Python &amp; Locks</button>
+          <span class="muted">Page 4 of 5</span>
+          <button class="btn primary" data-goto="codehealth" type="button">Next: CodeHealth &amp; Frameworks</button>
+        </div>
+      </section>
+
+      <!-- VIEW 5: CODEHEALTH & MULTI-FRAMEWORK -->
+      <section class="view" id="view-codehealth">
+        <h1>Integrating with <code>codehealth</code> across ADK and LangGraph</h1>
+        <p class="lead">
+          Phase A runs 100% locally via the standalone Rust binary (with Z3 statically linked and zero Bazel required in target repos) with zero Pub/Sub or BigQuery schema changes.
+          One shared workflow diagram format + embedded Z3 math checker + real-run trace replay covers vanilla ADK (Python, Go, TypeScript, Java) and LangGraph (Python, TypeScript).
+        </p>
+
+        <div class="panel">
+          <div class="tabs" id="chTabs" role="tablist">
+            <button class="tab active" data-ch="phaseA" type="button" role="tab">Phase A: Local-Only Seams (0 Backend Changes)</button>
+            <button class="tab" data-ch="phaseB" type="button" role="tab">Phase B: Optional Dashboard Counters Later</button>
+          </div>
+
+          <div id="phaseAPanel">
+            <p class="muted" style="margin-bottom:12px;">Click any <code>codehealth</code> Rust module to see what gets added.</p>
+            <div class="pipe-list" id="pipeList"></div>
+            <div class="grid-2" id="pipeDetail"></div>
+          </div>
+
+          <div id="phaseBPanel" style="display:none;">
+            <div class="grid-2">
+              <div>
+                <h3>Dedicated numeric counters (kept separate from test mutation score)</h3>
+                <p class="muted">
+                  The existing test-suite mutation score (<code>M10 mutation_score_pct</code>) stays reserved for code-coverage mutation testing on high-churn files.
+                  Only simple repo-level counts ever leave the laptop; raw blueprints, Z3 traces, and receipts remain local in <code>.codehealth/</code>.
+                </p>
+                <pre><code>optional int64 agent_claims_proven_count = 48;
+optional int64 agent_claims_violated_count = 49;
+optional int64 agent_tcb_violation_count = 50;
+optional double agent_guard_mutation_score_pct = 51;</code></pre>
+              </div>
+              <div>
+                <h3>Cross-layer lockstep (<code>//rust/libs/codehealth/schema:cross_layer_contract_test</code>)</h3>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>#</th><th>File</th><th>Layer</th></tr></thead>
+                    <tbody>
+                      <tr><td>1</td><td><code>proto/codehealth/v1/report.proto</code></td><td>Canonical Proto3 contract</td></tr>
+                      <tr><td>2</td><td><code>rust/libs/codehealth/schema/src/lib.rs</code></td><td>Rust validator &amp; wire JSON</td></tr>
+                      <tr><td>3</td><td><code>infra/terraform/codehealth/sql/repo_snapshots.sql</code> + <code>bigquery.tf</code></td><td>BigQuery table</td></tr>
+                      <tr><td>4</td><td><code>infra/terraform/codehealth/sql/v_project_*.sql</code> + <code>v_my_repos.sql</code></td><td>Authorized Views</td></tr>
+                      <tr><td>5</td><td><code>rust/libs/codehealth/sources/</code> + <code>ts/apps/codehealth/dashboard/</code></td><td>BFF &amp; Angular 22 UI</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>Multi-framework support (Tier A + Tier B)</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Capability</th>
+                  <th>ADK Python v2</th>
+                  <th>LangGraph (Py &amp; TS)</th>
+                  <th>ADK Go / TS / Java</th>
+                  <th>Classic LangChain</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Tier A: Full-repo direct &amp; indirect import check on locked safety folder</strong></td>
+                  <td><span class="tag ok">Native</span></td>
+                  <td><span class="tag ok">Native</span></td>
+                  <td><span class="tag ok">Native</span></td>
+                  <td><span class="tag ok">Native</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Tier A: Separate <code>--spec</code> rules, receipts &amp; fire drills</strong></td>
+                  <td><span class="tag ok">Native</span></td>
+                  <td><span class="tag ok">Native</span></td>
+                  <td><span class="tag ok">Native</span></td>
+                  <td><span class="tag ok">Native</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Tier B: Static code-to-diagram translation + Z3 checks</strong></td>
+                  <td><span class="tag ok">Code / optional YAML</span></td>
+                  <td><span class="tag ok">Code / optional JSON</span></td>
+                  <td><span class="tag ok">Code</span></td>
+                  <td><span class="tag warn">Skip (linear chains)</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Tier B: Real-run trace replay (<code>.codehealth/traces/*.jsonl</code>)</strong></td>
+                  <td><span class="tag ok">Traces or optional Petri runner</span></td>
+                  <td><span class="tag ok">Traces + SDK upgrade tests</span></td>
+                  <td><span class="tag ok">Traces + SDK upgrade tests</span></td>
+                  <td><span class="tag info">Policy fire drills</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>Four traps we are intentionally avoiding</h2>
+          <div class="grid-2">
+            <div>
+              <h3>Skip Lean 4 for evolving agent workflows</h3>
+              <p class="muted">Z3 proves rules or finds concrete bug traces in 10 to 500 ms automatically. Save Lean 4 for tiny, rarely changing core libraries.</p>
+              <h3>Never wrap simple 2-step chains in Petri nets</h3>
+              <p class="muted">Keep classic <code>prompt | llm | parser</code> chains at Tier A (locked safety folder + fire drills). Use Z3 where retries, parallel work, or writes exist.</p>
+            </div>
+            <div>
+              <h3>Never try to "prove" LLM wording</h3>
+              <p class="muted">Keep answer quality in agent trajectory evals (<code>M12</code>). Use Z3 strictly for loops, tickets, ordering, state races, and folder isolation.</p>
+              <h3>Never trust an empty <code>assumed</code> list</h3>
+              <p class="muted">Every real system relies on external assumptions (API idempotency, IAM caps, locks). Listing them makes code review honest and fast.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="pager">
+          <button class="btn" data-goto="receipts" type="button">Previous: Receipts &amp; Fire Drills</button>
+          <span class="muted">Page 5 of 5</span>
+          <button class="btn" data-goto="overview" type="button">Back to Start</button>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <script>
+    // =========================================================================
+    // Theme: system preference first, then explicit user choice
+    // =========================================================================
+    const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    let currentTheme = prefersDark ? "dark" : "light";
+
+    function applyTheme(theme) {
+      currentTheme = theme;
+      document.documentElement.setAttribute("data-theme", theme);
+      const label = theme === "dark" ? "Light" : "Dark";
+      document.getElementById("themeToggle").textContent = label;
+      document.getElementById("themeToggleMobile").textContent = label;
+    }
+    document.getElementById("themeToggle").addEventListener("click", () => applyTheme(currentTheme === "dark" ? "light" : "dark"));
+    document.getElementById("themeToggleMobile").addEventListener("click", () => applyTheme(currentTheme === "dark" ? "light" : "dark"));
+    applyTheme(currentTheme);
+
+    // =========================================================================
+    // View Navigation (Sidebar, Mobile, Pager, Keys 1-5)
+    // =========================================================================
+    const VIEW_ORDER = ["overview", "simulator", "python", "receipts", "codehealth"];
+
+    function setView(viewId) {
+      if (!VIEW_ORDER.includes(viewId)) return;
+      document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === `view-${viewId}`));
+      document.querySelectorAll("[data-view]").forEach(btn => btn.classList.toggle("active", btn.dataset.view === viewId));
+      window.scrollTo({ top: 0 });
+    }
+
+    document.querySelectorAll("[data-view]").forEach(btn => btn.addEventListener("click", () => setView(btn.dataset.view)));
+    document.querySelectorAll("[data-goto]").forEach(btn => btn.addEventListener("click", () => setView(btn.dataset.goto)));
+    window.addEventListener("keydown", (e) => {
+      if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.metaKey || e.ctrlKey || e.altKey) return;
+      const num = Number(e.key);
+      if (num >= 1 && num <= VIEW_ORDER.length) setView(VIEW_ORDER[num - 1]);
+    });
+
+    function escapeHtml(str) {
+      return str.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    }
+
+    // =========================================================================
+    // View 1: 3-Layer Model
+    // =========================================================================
+    const LAYERS = {
+      untrusted: {
+        title: "Layer 1: Vanilla Agent Code & Prompts (Unpredictable)",
+        tag: "Unpredictable",
+        tagCls: "warn",
+        bullets: [
+          "Stays 100% vanilla ADK or LangGraph with zero verification imports or decorators in agents/.",
+          "Z3 assumes the LLM could pick ANY allowed branch, so your rules must hold even under worst-case choices.",
+          "Answer quality stays in normal agent trajectory evals (M12), not math proofs."
+        ],
+        file: "agents/workflow.py",
+        code: `# Vanilla ADK or LangGraph code. No special runtime required.
+refund_agent = LlmAgent(
+    name="refund_decider",
+    model="gemini-2.5-flash",
+    instruction="Check if the customer qualifies for a refund.",
+    tools=[lookup_invoice, issue_refund],
+)`
+      },
+      petri: {
+        title: "Layer 2: Shared Workflow Diagram + Z3 Checker",
+        tag: "Checked Before Deploy",
+        tagCls: "info",
+        bullets: [
+          "The standalone Rust codehealth binary reads your repo statically using tree-sitter (never imports or executes customer code).",
+          "Translates workflows and custom functions into a shared Petri-net diagram checked by embedded statically-linked Z3 in 10 to 500 ms.",
+          "Double-checks the diagram against real runs by replaying lightweight .codehealth/traces/*.jsonl logs."
+        ],
+        file: "Command run locally or in CI (zero Bazel in target repo)",
+        code: `# Checks folder isolation, Z3 rules, fire drills, and real-run traces:
+codehealth verify --repo . --spec .codehealth/invariants.yaml
+
+# Optional: teams that want native Petri execution on ADK Python v2
+# can also use adk-libpetri to upgrade assumed locks into runtime proofs.`
+      },
+      tcb: {
+        title: "Layer 3: Locked Safety Folder & Separate Rules File",
+        tag: "Locked Folder + Rules File",
+        tagCls: "ok",
+        bullets: [
+          "Safety rules live outside agent code (.codehealth/invariants.yaml or an external org policy repo) so agent refactors cannot delete them.",
+          "Deterministic checks live in policy/ or trusted/ with a full-repo direct and indirect import wall blocking agents, LLMs, importlib, and raw network/subprocess calls.",
+          "Prints an honest JSON receipt separating proved rules, assumed locks/APIs, and any taint flags."
+        ],
+        file: "policy/guards/commit_policy.py",
+        code: `# Plain deterministic Python. Zero LLM, agent, or network imports.
+MAX_AUTO_REFUND_CENTS = 50_000
+
+def authorize_refund(amount_cents: int, key: str, approval: str | None) -> None:
+    if not key:
+        raise PolicyDenied("Missing idempotency key")
+    if amount_cents <= 0:
+        raise PolicyDenied("Refund amount must be positive")
+    if amount_cents > MAX_AUTO_REFUND_CENTS and not approval:
+        raise PolicyDenied("Human approval required above $500")`
+      }
+    };
+
+    function renderLayer(key) {
+      document.querySelectorAll("#layerList .layer-item").forEach(el => {
+        el.classList.toggle("active", el.dataset.layer === key);
+      });
+      const d = LAYERS[key];
+      document.getElementById("layerDetail").innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+          <h3 style="margin:0;">${d.title}</h3>
+          <span class="tag ${d.tagCls}">${d.tag}</span>
+        </div>
+        <ul class="clean-list">
+          ${d.bullets.map(b => `<li>${b}</li>`).join("")}
+        </ul>
+        <div class="muted" style="margin-bottom:6px;">${d.file}</div>
+        <pre><code>${escapeHtml(d.code)}</code></pre>
+      `;
+    }
+    document.querySelectorAll("#layerList .layer-item").forEach(el => {
+      el.addEventListener("click", () => renderLayer(el.dataset.layer));
+    });
+
+    // =========================================================================
+    // View 2: Live Bug Demo
+    // =========================================================================
+    const sim = { mode: "naive", marking: {}, log: [], timer: null };
+
+    function resetSim(mode = sim.mode) {
+      if (sim.timer) { clearInterval(sim.timer); sim.timer = null; }
+      sim.mode = mode;
+      sim.marking = {
+        userIn: 1,
+        branchA: 0,
+        branchB: 0,
+        commitPermit: mode === "permit" ? 1 : 0,
+        inFlight: 0,
+        committed: 0
+      };
+      sim.log = [
+        mode === "naive"
+          ? "Ready (Buggy design): 1 user request waiting. Rule: only start sending if 'sent' is 0."
+          : "Ready (Safe design): 1 user request waiting + 1 single-use ticket on the table."
+      ];
+      renderSim();
+    }
+
+    function simTransitions() {
+      const m = sim.marking;
+      const naive = sim.mode === "naive";
+      return [
+        {
+          id: "fanOut",
+          label: "1. Start Both Branches",
+          enabled: m.userIn >= 1,
+          fire() {
+            m.userIn -= 1; m.branchA += 1; m.branchB += 1;
+            sim.log.push("Step 1: Request splits into Branch A and Branch B.");
+          }
+        },
+        {
+          id: "startA",
+          label: "2a. Branch A Starts Send",
+          enabled: naive ? (m.branchA >= 1 && m.committed === 0) : (m.branchA >= 1 && m.commitPermit >= 1),
+          fire() {
+            m.branchA -= 1;
+            if (!naive) m.commitPermit -= 1;
+            m.inFlight += 1;
+            sim.log.push(!naive
+              ? "Step 2a: Branch A grabs the ONLY ticket and starts API call (tickets left = 0)."
+              : (m.inFlight > 1
+                ? "Step 2a: RACE BUG! Branch A also sees 'sent == 0' while B is still running (inFlight=2)."
+                : "Step 2a: Branch A sees 'sent == 0' and starts API call (inFlight=1, sent is STILL 0!)."));
+          }
+        },
+        {
+          id: "startB",
+          label: "2b. Branch B Starts Send",
+          enabled: naive ? (m.branchB >= 1 && m.committed === 0) : (m.branchB >= 1 && m.commitPermit >= 1),
+          fire() {
+            m.branchB -= 1;
+            if (!naive) m.commitPermit -= 1;
+            m.inFlight += 1;
+            sim.log.push(!naive
+              ? "Step 2b: Branch B grabs the ONLY ticket and starts API call (tickets left = 0)."
+              : (m.inFlight > 1
+                ? "Step 2b: RACE BUG! Branch B also sees 'sent == 0' while A is still running (inFlight=2)."
+                : "Step 2b: Branch B sees 'sent == 0' and starts API call (inFlight=1, sent is STILL 0!)."));
+          }
+        },
+        {
+          id: "complete",
+          label: "3. API Call Finishes",
+          enabled: m.inFlight >= 1,
+          fire() {
+            m.inFlight -= 1; m.committed += 1;
+            sim.log.push(m.committed > 1
+              ? "Step 3: DOUBLE SEND! Both API calls finished -> 2 refunds sent for 1 request!"
+              : "Step 3: API call finishes -> 1 refund sent.");
+          }
+        }
+      ];
+    }
+
+    function renderSim() {
+      const m = sim.marking;
+      const naive = sim.mode === "naive";
+      const list = simTransitions();
+      const map = Object.fromEntries(list.map(t => [t.id, t]));
+
+      document.getElementById("modeNaive").className = naive ? "btn active-danger" : "btn";
+      document.getElementById("modePermit").className = !naive ? "btn active-success" : "btn";
+      document.getElementById("btnReplay").textContent = naive ? "Watch Bug Happen" : "Test Same Race on Safe Design";
+
+      const st = document.getElementById("simStatus");
+      if (m.committed > 1) {
+        st.className = "status-bar fail";
+        st.innerHTML = `<span><strong>BUG REPRODUCED (Z3 found a failing path):</strong> <code>sent = ${m.committed}</code> (rule allows at most 1). Both branches started before the first call finished.</span><span class="tag fail">DOUBLE SEND</span>`;
+      } else if (m.inFlight > 1) {
+        st.className = "status-bar fail";
+        st.innerHTML = `<span><strong>Race triggered:</strong> 2 API calls are in flight simultaneously. Finish them to observe the double send.</span><span class="tag fail">2 IN FLIGHT</span>`;
+      } else if (!naive) {
+        st.className = "status-bar ok";
+        st.innerHTML = `<span><strong>PROVED SAFE (Z3 proved double send impossible):</strong> Because Branch A consumes the single ticket (or sits after a merge step / verified lock), Branch B cannot start a second send.</span><span class="tag ok">MAX 1 SEND</span>`;
+      } else {
+        st.className = "status-bar warn";
+        st.innerHTML = `<span><strong>Hidden race bug:</strong> Click <strong>Watch Bug Happen</strong> to see how two parallel branches slip past an "if not sent yet" check.</span><span class="tag warn">VULNERABLE</span>`;
+      }
+
+      const coords = {
+        userIn: { x: 56, y: 150, label: "request" },
+        branchA: { x: 220, y: 76, label: "branchA" },
+        branchB: { x: 220, y: 224, label: "branchB" },
+        commitPermit: { x: 348, y: 150, label: "ticket" },
+        inFlight: { x: 468, y: 150, label: "inFlight" },
+        committed: { x: 584, y: 150, label: "sent" }
+      };
+
+      const dots = (cx, cy, count, bad) => {
+        if (count === 0) return "";
+        const fill = bad ? "var(--accent)" : "var(--primary)";
+        if (count === 1) return `<circle cx="${cx}" cy="${cy}" r="6.5" fill="${fill}" />`;
+        return `<circle cx="${cx - 7.5}" cy="${cy}" r="6" fill="${fill}" /><circle cx="${cx + 7.5}" cy="${cy}" r="6" fill="${fill}" />`;
+      };
+
+      const placeSvg = (k, hidden = false) => {
+        if (hidden) return "";
+        const p = coords[k];
+        const c = m[k];
+        const bad = (k === "committed" && c > 1) || (k === "inFlight" && c > 1);
+        const stroke = bad ? "var(--accent)" : (k === "commitPermit" ? "var(--success)" : "var(--border-strong)");
+        const fill = bad ? "var(--accent-soft)" : (k === "commitPermit" ? "var(--success-soft)" : "var(--surface)");
+        return `
+          <g>
+            <circle cx="${p.x}" cy="${p.y}" r="22" fill="${fill}" stroke="${stroke}" stroke-width="${bad ? 2.5 : 1.5}" />
+            ${dots(p.x, p.y, c, bad)}
+            <text x="${p.x}" y="${p.y + 37}" fill="var(--text)" font-size="11.5" font-weight="600" text-anchor="middle">${p.label} (${c})</text>
+          </g>`;
+      };
+
+      const transSvg = (id, x, y, w, h, text) => {
+        const en = map[id].enabled;
+        const fill = en ? "var(--primary-soft)" : "var(--surface)";
+        const stroke = en ? "var(--primary)" : "var(--border-strong)";
+        const col = en ? "var(--primary)" : "var(--text-muted)";
+        return `
+          <g data-svg-fire="${id}" style="cursor:${en ? "pointer" : "not-allowed"};">
+            <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="5" fill="${fill}" stroke="${stroke}" stroke-width="${en ? 2 : 1.5}" />
+            <text x="${x + w / 2}" y="${y + h / 2 + 4}" fill="${col}" font-size="11" font-weight="600" text-anchor="middle">${text}</text>
+          </g>`;
+      };
+
+      const guardArcs = naive
+        ? `
+          <path d="M 584 128 C 584 22, 348 22, 348 54" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-dasharray="5 3" />
+          <circle cx="348" cy="57" r="4" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.8" />
+          <path d="M 584 172 C 584 278, 348 278, 348 246" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-dasharray="5 3" />
+          <circle cx="348" cy="243" r="4" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.8" />
+          <text x="468" y="18" fill="var(--accent)" font-size="10.5" font-weight="600" text-anchor="middle">only if sent == 0 (buggy!)</text>
+        `
+        : `
+          <line x1="348" y1="128" x2="348" y2="96" stroke="var(--success)" stroke-width="2" marker-end="url(#arrGreen)" />
+          <line x1="348" y1="172" x2="348" y2="204" stroke="var(--success)" stroke-width="2" marker-end="url(#arrGreen)" />
+        `;
+
+      document.getElementById("petriSvg").innerHTML = `
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)" />
+          </marker>
+          <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--success)" />
+          </marker>
+        </defs>
+
+        <line x1="78" y1="150" x2="108" y2="150" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr)" />
+        <line x1="164" y1="138" x2="200" y2="92" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr)" />
+        <line x1="164" y1="162" x2="200" y2="208" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr)" />
+        <line x1="242" y1="76" x2="296" y2="76" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr)" />
+        <line x1="242" y1="224" x2="296" y2="224" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr)" />
+        <line x1="398" y1="84" x2="450" y2="133" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr)" />
+        <line x1="398" y1="216" x2="450" y2="167" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr)" />
+        <line x1="490" y1="150" x2="508" y2="150" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr)" />
+        <line x1="552" y1="150" x2="560" y2="150" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr)" />
+
+        ${guardArcs}
+        ${placeSvg("userIn")}
+        ${placeSvg("branchA")}
+        ${placeSvg("branchB")}
+        ${placeSvg("commitPermit", naive)}
+        ${placeSvg("inFlight")}
+        ${placeSvg("committed")}
+
+        ${transSvg("fanOut", 110, 132, 54, 36, "Split")}
+        ${transSvg("startA", 298, 58, 100, 36, "Send A")}
+        ${transSvg("startB", 298, 206, 100, 36, "Send B")}
+        ${transSvg("complete", 509, 132, 43, 36, "Finish")}
+      `;
+
+      document.querySelectorAll("#petriSvg [data-svg-fire]").forEach(el => {
+        el.addEventListener("click", () => {
+          const t = map[el.dataset.svgFire];
+          if (t && t.enabled) { t.fire(); renderSim(); }
+        });
+      });
+
+      const ctrl = document.getElementById("fireControls");
+      ctrl.innerHTML = list.map(t =>
+        `<button class="btn ${t.enabled ? "primary" : ""}" data-fire="${t.id}" ${t.enabled ? "" : "disabled"} type="button">${t.label}</button>`
+      ).join("");
+      ctrl.querySelectorAll("[data-fire]").forEach(b => {
+        b.addEventListener("click", () => {
+          const t = map[b.dataset.fire];
+          if (t && t.enabled) { t.fire(); renderSim(); }
+        });
+      });
+
+      const logEl = document.getElementById("traceLog");
+      logEl.innerHTML = sim.log.map(line => {
+        const cls = (line.includes("DOUBLE SEND") || line.includes("RACE BUG")) ? "err" : (line.includes("ONLY ticket") || line.includes("BLOCKED:") ? "ok" : "");
+        return `<div class="${cls}">${escapeHtml(line)}</div>`;
+      }).join("");
+      logEl.scrollTop = logEl.scrollHeight;
+
+      document.getElementById("yamlHeading").textContent = naive
+        ? "Buggy generated diagram (Z3 rejects in CI)"
+        : "Safe generated diagram (Z3 proves in ~2ms)";
+
+      document.getElementById("simYaml").innerHTML = naive
+        ? `<code>transitions:
+  SendA:
+    in: [branchA]
+<span class="hl-bad">    inhibit: [sent]     # BUG: only checks if 'sent' is empty right now</span>
+    out: [inFlight]
+  SendB:
+    in: [branchB]
+<span class="hl-bad">    inhibit: [sent]     # BUG: also passes while SendA is still running</span>
+    out: [inFlight]
+
+# Separate rule in --spec:
+side_effects:
+  - tool: "issue_refund"
+    max_executions_per_turn: 1</code>`
+        : `<code>initial_marking:
+  request: 1
+<span class="hl-good">  commitPermit: 1       # Single ticket (from merge step, verified lock, or Petri runner)</span>
+
+transitions:
+  SendA:
+<span class="hl-good">    in: [branchA, commitPermit]  # Consumes the single ticket</span>
+    out: [inFlight]
+  SendB:
+<span class="hl-good">    in: [branchB, commitPermit]  # Blocked once A takes the ticket</span>
+    out: [inFlight]
+
+# Math proof: commitPermit + inFlight + sent always equals 1</code>`;
+
+      document.getElementById("simNote").innerHTML = naive
+        ? "<strong>Plain-English takeaway:</strong> Checking \"has anyone finished sending yet?\" fails when two calls overlap in time. Z3 finds this 4-step bug automatically before merge."
+        : "<strong>Plain-English takeaway:</strong> Putting the write after a merge step, guarding it with a verified lock or exception (Page 3), or running on a Petri ticket guarantees <code>sent &le; 1</code> under every possible timing order.";
+    }
+
+    document.getElementById("modeNaive").addEventListener("click", () => resetSim("naive"));
+    document.getElementById("modePermit").addEventListener("click", () => resetSim("permit"));
+    document.getElementById("btnReset").addEventListener("click", () => resetSim(sim.mode));
+    document.getElementById("btnReplay").addEventListener("click", () => {
+      resetSim(sim.mode);
+      const seq = ["fanOut", "startA", "startB", "complete", "complete"];
+      let i = 0;
+      sim.timer = setInterval(() => {
+        if (i >= seq.length) { clearInterval(sim.timer); sim.timer = null; return; }
+        const map = Object.fromEntries(simTransitions().map(t => [t.id, t]));
+        const t = map[seq[i++]];
+        if (t && t.enabled) { t.fire(); renderSim(); }
+        else if (t && t.id !== "complete") {
+          sim.log.push(`BLOCKED: ${t.label} cannot run because the ticket is already gone (safe!).`);
+          renderSim();
+        } else {
+          clearInterval(sim.timer);
+          sim.timer = null;
+        }
+      }, 750);
+    });
+
+    // =========================================================================
+    // View 3: Custom Python Functions & Locks
+    // =========================================================================
+    const PY_TABS = {
+      locks: {
+        title: "Avoiding false alarms on real Python locks (without hiding bugs)",
+        summary: "A plain asyncio.Lock only stops two branches from running at the exact same moment; without a per-turn committed flag inside the lock, both still run back-to-back and double-send. Our translator distinguishes reusable locks from true at-most-once guards.",
+        points: [
+          "Same shared lock + per-turn committed guard inside the critical section (module-level or policy/guards/): adds a single-use assumed_permit so Z3 does not emit a false alarm, and logs the guard under receipt.assumed.",
+          "Plain shared lock alone (no per-turn flag inside): modeled only as a reusable mutex (acquired and released), so Z3 still catches sequential double-sends.",
+          "Buggy function-local lock (lock = asyncio.Lock() created inside the function body): rejected immediately because every call gets a fresh lock that protects nothing.",
+          "Test requirement: if no concurrency or fire-drill test covers the guard, the receipt flags untested_assumed_guard."
+        ],
+        code: `# GOOD: same shared lock + per-turn guard -> adds assumed_permit
+#       and records it under receipt.assumed (no false alarm!)
+_refund_lock = asyncio.Lock()
+
+async def issue_refund(turn_state, req):
+    async with _refund_lock:
+        if turn_state.refund_committed:
+            return
+        turn_state.refund_committed = True
+        return await billing_api.refund(req)
+
+# BAD: function-local lock -> REJECTED (fresh lock per call!)
+async def buggy_refund(req):
+    lock = asyncio.Lock()  # Protects nothing! Z3 still catches race.
+    async with lock:
+        return await billing_api.refund(req)`
+      },
+      routers: {
+        title: "Custom Python routing functions (edges & conditional branches)",
+        summary: "ADK Workflows and LangGraph add_conditional_edges() frequently use plain Python functions to pick the next step. Z3 does not need to understand the Python business logic inside.",
+        points: [
+          "The code parser reads possible destinations from Literal[...] / Enum return types or return '...' string literals inside the function.",
+          "The translator adds a branch that assumes the function could return ANY of those values at any time (plus an _unknown fallback if the return type is open str).",
+          "Why this shortcut is safe: if your safety rules still hold when ANY return value is possible, they definitely hold for your real Python code.",
+          "Dynamic targets like return state['next'] cannot be listed ahead of time, so they are marked unverified + taint_flags: ['dynamic_route_target']."
+        ],
+        code: `from typing import Literal
+
+# Parser finds {"approve", "retry", "reject"} -> Z3 tests ALL three paths
+def route_after_check(state: RefundState) -> Literal["approve", "retry", "reject"]:
+    if state.confidence < 0.7:
+        return "retry"
+    if state.eligible:
+        return "approve"
+    return "reject"
+
+# Dynamic lookup -> blocked from passing cleanly (unverified + tainted)
+def dynamic_router(state: RefundState) -> str:
+    return state["next_step"]  # -> taint: dynamic_route_target`
+      },
+      nodes: {
+        title: "Custom Python workflow nodes (scanning inside def / async def)",
+        summary: "Before turning a custom Python node (or BaseAgent._run_async_impl) into a single diagram step, the code parser scans its body for four hidden escapes so bugs cannot hide inside custom code.",
+        points: [
+          "Hidden writes: calls to tracked tools or edits to Session.state / returned State dict keys mark the step as a writer so single-commit and state-race rules still apply.",
+          "Hidden concurrency: static asyncio.gather(a(), b()) becomes two parallel branches; dynamic create_task loops or TaskGroup flag opaque_internal_concurrency.",
+          "Hidden retry loops: while / for loops wrapping LLM or API calls become a bounded loop if range(N) is present, or fail on unbounded while True:.",
+          "Hidden locks: handled by the shared-vs-local lock rule in Tab 1."
+        ],
+        code: `# Static parser inspects inside custom workflow nodes too:
+async def custom_verify_node(ctx):
+    # Static gather -> translated into 2 parallel branches
+    a, b = await asyncio.gather(check_fraud(ctx), check_balance(ctx))
+
+    # Static retry cap -> translated to finite budget = 3
+    for _ in range(3):
+        res = await call_policy_api(a, b)
+        if res.ok:
+            break
+
+    # State write -> checked for parallel write-race collisions
+    return {"verified": res.ok}`
+      },
+      opaque: {
+        title: "Unreadable custom Python functions (documented exceptions in --spec)",
+        summary: "Sometimes a custom node relies on external libraries, DB unique constraints, or dynamic dispatch that static parsing cannot inspect. Never guess silently and never clutter agent code with decorators.",
+        points: [
+          "Default behavior: mark the node unverified and set taint_flags: ['opaque_python_node'] so reviewers see the blind spot.",
+          "Clean escape hatch: add a small, reviewable exception under axioms: in your separate --spec YAML naming the target, kind, protection mechanism, and backing test.",
+          "The translator adds the declared ticket to the workflow diagram and copies the exception verbatim into receipt.assumed."
+        ],
+        code: `# Inside separate .codehealth/invariants.yaml (zero edits to agents/):
+axioms:
+  - target: "agents/tools/billing.py:issue_refund"
+    kind: "at_most_once_guard"
+    mechanism: "policy/guards/commit_policy.py:refund_lock + per-turn flag"
+    verified_by_test: "tests/test_refund_lock.py::test_parallel_single_commit"`
+      }
+    };
+
+    function renderPy(key) {
+      document.querySelectorAll("#pyTabs .tab").forEach(t => t.classList.toggle("active", t.dataset.py === key));
+      const d = PY_TABS[key];
+      document.getElementById("pyBody").innerHTML = `
+        <div class="grid-2">
+          <div>
+            <h3>${d.title}</h3>
+            <p class="muted" style="margin-bottom:12px;">${d.summary}</p>
+            <ul class="clean-list">
+              ${d.points.map(p => `<li>${p}</li>`).join("")}
+            </ul>
+          </div>
+          <pre><code>${escapeHtml(d.code)}</code></pre>
+        </div>
+      `;
+    }
+    document.querySelectorAll("#pyTabs .tab").forEach(t => t.addEventListener("click", () => renderPy(t.dataset.py)));
+
+    // =========================================================================
+    // View 4: Receipt & Fire-Drill Lab
+    // =========================================================================
+    function updateReceipt() {
+      const scenSharedLock = document.getElementById("scenSharedLock").checked;
+      const mutLocalLock = document.getElementById("mutLocalLock").checked;
+      const mutBoundary = document.getElementById("mutBoundary").checked;
+      const mutOpaque = document.getElementById("mutOpaque").checked;
+      const mutNoZ3 = document.getElementById("mutNoZ3").checked;
+
+      const proven = [];
+      const violated = [];
+      const assumed = [
+        "issue_refund API is idempotent on idempotency_key",
+        "External IAM caps refund service account at <= $500 per call"
+      ];
+      const unverified = [
+        "LLM semantic accuracy of refund eligibility reasoning (covered by agent evals)"
+      ];
+      const taintFlags = [];
+
+      if (mutNoZ3) {
+        taintFlags.push("z3_missing");
+      } else {
+        if (mutLocalLock) {
+          violated.push({
+            claim: "at_most_one_refund_per_turn",
+            reason: "Function-local asyncio.Lock() at agents/tools/billing.py:18 rejected (fresh lock per call). Z3 failing path: SendA -> SendB -> Finish x2."
+          });
+        } else if (scenSharedLock) {
+          proven.push({ claim: "at_most_one_refund_per_turn", solver: "z3", method: "math_proof (using assumed lock + per-turn guard)" });
+          assumed.unshift("Shared lock + per-turn guard policy/guards/commit_policy.py:refund_lock (backed by tests/test_refund_lock.py)");
+        } else {
+          violated.push({
+            claim: "at_most_one_refund_per_turn",
+            reason: "No merge step, ticket, or verified lock + per-turn guard protecting parallel issue_refund calls."
+          });
+        }
+
+        proven.push({ claim: "bounded_clarification_loop_max_3", solver: "z3", method: "math_proof" });
+        proven.push({ claim: "parallel_state_write_race_free", solver: "z3", method: "separate_state_keys" });
+      }
+
+      if (mutBoundary) {
+        violated.push({
+          claim: "policy_folder_isolated_from_llm",
+          reason: "policy/guards/commit_policy.py directly or indirectly imports agents.prompts or requests (forbidden)"
+        });
+      } else {
+        proven.push({ claim: "policy_folder_isolated_from_llm", solver: "import-graph", method: "full_repo_direct_and_indirect" });
+      }
+
+      if (mutOpaque) {
+        unverified.push("agents/custom_router.py:dispatch_node (dynamic create_task with no documented exception in --spec)");
+        taintFlags.push("opaque_python_node");
+      }
+
+      const tainted = taintFlags.length > 0;
+      const status = violated.length > 0 ? "VIOLATED" : (tainted ? "TAINTED" : "PROVEN_WITH_ASSUMPTIONS");
+
+      const receipt = {
+        schema_version: "1.0",
+        policy_name: "refund-agent-safety",
+        framework: "adk_python",
+        status,
+        tainted,
+        proven,
+        violated,
+        assumed,
+        unverified,
+        taint_flags: taintFlags
+      };
+
+      document.getElementById("receiptJson").textContent = JSON.stringify(receipt, null, 2);
+
+      const tag = document.getElementById("receiptTag");
+      const bar = document.getElementById("gateStatus");
+      if (status === "VIOLATED") {
+        tag.className = "tag fail"; tag.textContent = "VIOLATED";
+        bar.className = "status-bar fail";
+        bar.innerHTML = `<span><strong>Blocked (${violated.length} violation):</strong> Catching broken locks or forbidden imports proves the check blocks bad code by default.</span><span class="tag fail">BLOCKED</span>`;
+      } else if (status === "TAINTED") {
+        tag.className = "tag warn"; tag.textContent = "TAINTED";
+        bar.className = "status-bar warn";
+        bar.innerHTML = `<span><strong>Incomplete check (Tainted):</strong> <code>${taintFlags.join(", ")}</code>. Reviewers see the exact blind spot instead of a fake pass.</span><span class="tag warn">TAINTED</span>`;
+      } else {
+        tag.className = "tag ok"; tag.textContent = "PROVEN_WITH_ASSUMPTIONS";
+        bar.className = "status-bar ok";
+        bar.innerHTML = `<span><strong>Clean receipt (zero false alarms):</strong> Shared lock + per-turn guard is logged honestly under <code>assumed</code>, and all ${proven.length} checks pass.</span><span class="tag ok">READY</span>`;
+      }
+    }
+    document.querySelectorAll("#mutantInputs input").forEach(i => i.addEventListener("change", updateReceipt));
+
+    const REPO_FILES = [
+      {
+        path: ".codehealth/invariants.yaml (or --spec)",
+        zone: "Separate Rules File",
+        zoneCls: "ok",
+        role: "Lives outside agent source code (gitignored sidecar or external org repo). Defines folder walls, loop/commit rules, and documented exceptions so agent refactors cannot delete rules.",
+        code: `boundaries:\n  - protected_paths: ["policy/**", "trusted/**"]\n    forbid_imports_matching: ["agents/**", "google.adk*", "importlib*", "requests*"]\nside_effects:\n  - tool: "issue_refund"\n    max_executions_per_turn: 1`
+      },
+      {
+        path: "policy/guards/commit_policy.py",
+        zone: "Locked (CODEOWNERS)",
+        zoneCls: "ok",
+        role: "Small, plain deterministic Python guards and shared locks. Checked across direct and indirect imports so it can never pull in LLM, agent, or network code.",
+        code: `refund_lock = asyncio.Lock()\n\ndef check_refund_policy(req: RefundRequest) -> None:\n    if req.amount_cents > 50_000 and not req.human_approval_id:\n        raise PolicyViolation("Need human approval above $500")`
+      },
+      {
+        path: "policy/mutants/",
+        zone: "Fire Drills",
+        zoneCls: "ok",
+        role: "Deliberately broken workflows and guards. codehealth verify confirms every broken example gets blocked.",
+        code: `# Fire drill 1: local asyncio.Lock() inside tool -> MUST FAIL\n# Fire drill 2: policy/ imports google.genai -> MUST FAIL\n# Fire drill 3: unbounded while True retry -> MUST FAIL`
+      },
+      {
+        path: "agents/workflow.py",
+        zone: "Vanilla Agent Code",
+        zoneCls: "warn",
+        role: "100% vanilla ADK or LangGraph code with zero verification decorators or runtime changes. Freely editable daily.",
+        code: `# Plain ADK Workflow or LangGraph StateGraph\n# Read statically by code parser -> workflow diagram -> Z3`
+      },
+      {
+        path: "tests/test_trace_conformance.py",
+        zone: "Reality Check",
+        zoneCls: "info",
+        role: "Runs normal unit tests and writes lightweight .codehealth/traces/*.jsonl logs. Replaying real traces against the workflow diagram proves the checked model never drifts from live code.",
+        code: `# Writes {"node": "verify_refund_policy"} -> {"node": "issue_refund"}\n# codehealth verify replays every trace against the diagram`
+      }
+    ];
+
+    function renderRepo(idx) {
+      document.getElementById("repoTree").innerHTML = REPO_FILES.map((f, i) => `
+        <button class="tree-btn ${i === idx ? "active" : ""}" data-repo="${i}" type="button">
+          <span class="tree-path">${f.path}</span>
+          <span class="tag ${f.zoneCls}">${f.zone}</span>
+        </button>
+      `).join("");
+      document.querySelectorAll("#repoTree [data-repo]").forEach(b => {
+        b.addEventListener("click", () => renderRepo(Number(b.dataset.repo)));
+      });
+      const f = REPO_FILES[idx];
+      document.getElementById("repoDetail").innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+          <h3 style="margin:0;"><code>${f.path}</code></h3>
+          <span class="tag ${f.zoneCls}">${f.zone}</span>
+        </div>
+        <p class="muted" style="margin-bottom:12px;">${f.role}</p>
+        <pre><code>${escapeHtml(f.code)}</code></pre>
+      `;
+    }
+
+    // =========================================================================
+    // View 5: CodeHealth Integration
+    // =========================================================================
+    const PIPE = [
+      {
+        step: "1. Settings",
+        file: "config.rs",
+        zone: "Local Only",
+        desc: "Extends AgentStackConfig in rust/libs/codehealth/analyzer/src/config.rs with optional spec_path, blueprint_globs, trace_globs (.codehealth/traces/*.jsonl), and require_agent_proofs.",
+        code: `agent_stack:
+  is_agent_heavy: true
+  frameworks: ["google-adk"]
+  spec_path: ".codehealth/invariants.yaml"
+  trace_globs: [".codehealth/traces/*.jsonl"]
+  require_agent_proofs: false`
+      },
+      {
+        step: "2. Doctor & Scaffold",
+        file: "doctor.rs + setup-wizard.md",
+        zone: "Check + Guided Fix",
+        desc: "/codehealth doctor checks embedded static Z3 readiness, ADK/LangGraph frameworks, your --spec file, a locked policy/ or trusted/ folder (with guards/ and mutants/), and trace logs. /codehealth setup then auto-fixes any gaps (creating .codehealth/invariants.yaml and, after your confirmation, policy/ or trusted/ + CODEOWNERS).",
+        code: `# /codehealth doctor checks what is missing; /codehealth setup fixes it:
+# 1. Confirms embedded static Z3 5.3.1, --spec, policy/ or trusted/, guards/, mutants/, traces
+# 2. Generates pre-filled .codehealth/invariants.yaml (--spec)
+# 3. Optionally scaffolds policy/ (or trusted/) + guards/ + mutants/
+# 4. Adds trace helper snippet and runs first codehealth verify`
+      },
+      {
+        step: "3. Verify Engine",
+        file: "platform_verify + agent_verify.rs",
+        zone: "Hash Cached",
+        desc: "Reusable rust/libs/platform/verify crate runs unscoped transitive FileAnalysis.imports checks on the locked safety folder, lowers code + custom functions into PetriNetIr, runs statically-linked Z3, checks fire drills, and replays real-run traces.",
+        code: `# Combined SHA-256 cache key covers:
+#   --spec + all source/dep files + fire drills + .codehealth/traces/*.jsonl
+# Never imports or executes target repository code; zero Bazel needed in target repos.`
+      },
+      {
+        step: "4. CLI Command",
+        file: "rust/tools/codehealth",
+        zone: "Standalone Binary",
+        desc: "Adds standalone `codehealth verify --repo . --spec <path> [--strict]` for fast dev loops and any CI pipeline (GitHub Actions, GitLab CI, etc.).",
+        code: `codehealth verify --repo . \\
+  --spec .codehealth/invariants.yaml \\
+  --emit-receipt .codehealth/agent-verification-receipt.json`
+      },
+      {
+        step: "5. Local Report",
+        file: "pipeline.rs + report.rs",
+        zone: "CODEHEALTH_LOCAL.md",
+        desc: "Saves .codehealth/agent-verification-receipt.json (proto/verification/v1/receipt.proto), embeds findings into local-audit.json, and renders untruncated counterexamples and boundary leaks in CODEHEALTH_LOCAL.md.",
+        code: `# Local CLI/CI gating in Phase A (overridable with rationale):
+# Zone C BigQuery v_project_latest.handoff_ready aligns only if Phase B promotes wire fields.`
+      },
+      {
+        step: "6. Dashboard",
+        file: "SKILL.md",
+        zone: "Existing UI",
+        desc: "/codehealth audit includes agent_verification findings in short_summary and findings_summary so risks appear on the existing CodeHealth dashboard immediately.",
+        code: `# Surfaced on existing dashboard via findings_summary:
+# "Blocked: function-local asyncio.Lock in agents/tools/billing.py:18
+#  leaves issue_refund raceable across parallel branches."`
+      }
+    ];
+
+    function renderPipe(idx) {
+      document.getElementById("pipeList").innerHTML = PIPE.map((p, i) => `
+        <button class="pipe-btn ${i === idx ? "active" : ""}" data-pipe="${i}" type="button">
+          <strong>${p.step}</strong>
+          <span>${p.file}</span>
+        </button>
+      `).join("");
+      document.querySelectorAll("#pipeList [data-pipe]").forEach(b => {
+        b.addEventListener("click", () => renderPipe(Number(b.dataset.pipe)));
+      });
+      const p = PIPE[idx];
+      document.getElementById("pipeDetail").innerHTML = `
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+            <h3 style="margin:0;">${p.step}: <code>${p.file}</code></h3>
+            <span class="tag ok">${p.zone}</span>
+          </div>
+          <p style="font-size:14px;margin:0;">${p.desc}</p>
+        </div>
+        <pre><code>${escapeHtml(p.code)}</code></pre>
+      `;
+    }
+
+    document.querySelectorAll("#chTabs .tab").forEach(tab => {
+      tab.addEventListener("click", () => {
+        const isA = tab.dataset.ch === "phaseA";
+        document.querySelectorAll("#chTabs .tab").forEach(t => t.classList.toggle("active", t === tab));
+        document.getElementById("phaseAPanel").style.display = isA ? "block" : "none";
+        document.getElementById("phaseBPanel").style.display = isA ? "none" : "block";
+      });
+    });
+
+    // Init
+    renderLayer("untrusted");
+    resetSim("naive");
+    renderPy("locks");
+    updateReceipt();
+    renderRepo(0);
+    renderPipe(0);
+  </script>
+</body>
+</html>

@@ -138,7 +138,22 @@ trace_conformance:
   trace_globs: [".codehealth/traces/*.jsonl"]
   require_conformance: false                 # set true in CI once differential/trace tests emit execution traces
 
-# 5. Explicit assumptions (copied verbatim into .codehealth/agent-verification-receipt.json; empty list triggers warning)
+# 5. Out-of-band axioms for custom workflow nodes, locks & external guards (zero decorators in agents/)
+#    Injected into the Petri IR as assumed permits/effects and copied verbatim into receipt.assumed.
+axioms:
+  - target: "agents/tools/billing.py:issue_refund"
+    kind: "at_most_once_guard"               # at_most_once_guard | opaque_node_contract
+    mechanism: "policy/guards/commit_policy.py:refund_lock (shared asyncio.Lock + per-turn committed flag)"
+    verified_by_test: "tests/test_concurrent_refund_lock.py::test_parallel_branches_single_commit"
+  # Optional example for an opaque custom workflow node:
+  # - target: "agents/custom_router.py:dispatch_node"
+  #   kind: "opaque_node_contract"
+  #   mechanism: "Bounded dispatch reviewed in PR #42"
+  #   writes: ["dispatch_status"]
+  #   routes: ["approve", "reject"]
+  #   verified_by_test: "tests/test_dispatch_node.py::test_routes_exhaustive"
+
+# 6. Explicit assumptions (copied verbatim into .codehealth/agent-verification-receipt.json; empty list triggers warning)
 assumptions:
   - "issue_refund API is idempotent on idempotency_key"
   - "External IAM caps refund service account at <= $500 per call"
@@ -187,6 +202,29 @@ Users do **NOT** need `adk-libpetri`'s executor runtime. Vanilla ADK (Python, Go
 3. **Classic LangChain (`LCEL` / `AgentExecutor`):**
    - Keep at **Tier A** (TCB import boundary + `trusted/` pre-commit tool guards + guard mutants + static `max_iterations` check). Do not force linear `prompt | llm | parser` chains into Petri nets.
 
+### Lowering Custom Functions & AST-Guided Axiom Refinement
+
+Real ADK `Workflow` / `BaseAgent` apps and LangGraph `StateGraph` apps rely heavily on **custom functions** (routing functions, custom node callables, and hand-written `asyncio.Lock` / `Semaphore` / `sync.Mutex` guards), not only declarative agent trees. Ignoring function bodies misses real bugs, while treating every lock as opaque causes false positives. `platform_verify` lowers custom functions in three explicit tiers during static `tree-sitter` compilation to `PetriNetIr`:
+
+1. **Custom routing / edge functions (`add_conditional_edges`, ADK `Workflow` edge callables):**
+   - Extract possible outcomes from `Literal[...]` / `Enum` / union return annotations or AST `return "..."` string literals.
+   - Lower the router to an unconstrained Petri **`xor` free choice** over those outcomes (plus an explicit `_unknown` branch whenever the return type is open `str`). Because Z3 checks every possible outcome, it does not need to understand business logic inside the router: this is a sound over-approximation.
+   - If the target is computed dynamically (e.g., `return state["next_node"]`), fail closed into `unverified` with `tainted: true` and `taint_flags: ["dynamic_route_target"]`.
+2. **Custom workflow nodes (`def` / `async def` nodes, `BaseAgent._run_async_impl`, TS/Go/Java equivalents):**
+   - Before lowering a custom node to an atomic Petri transition, scan its AST body for four hidden control-flow or side-effect escapes:
+     - **Hidden side effects & state writes:** Calls to tracked irreversible tools or mutations of `Session.state[...]` / returned `State` dict keys tag the transition as a commit or state-writer so Z3 enforces G4 and parallel state-race rules on custom nodes, not just `LlmAgent` tools.
+     - **Hidden internal concurrency:** Static `asyncio.gather(a(), b())` / `Promise.all([...])` lowers into parallel Petri branches; dynamic concurrency (`asyncio.create_task` in a loop, `TaskGroup`, `ThreadPoolExecutor`, unbounded goroutines) marks the node `unverified` with `tainted: true` and `taint_flags: ["opaque_internal_concurrency"]`.
+     - **Hidden internal retry loops:** `while` / `for` loops wrapping LLM or tool calls lower to a bounded cycle when a static bound (`range(N)`, `max_retries`) is present, or fail verification on `while True:` without a static break counter (`unbounded_internal_loop`).
+     - **Hand-written locks vs. at-most-once guards (`asyncio.Lock`, `asyncio.Semaphore(1)`, `sync.Mutex`, or `policy/` guard):** A reusable mutex (`async with lock:` / `mu.Lock()`) enforces **mutual exclusion** (serialization), NOT **at-most-once execution** (`max_executions_per_turn: 1`): without a per-turn committed/idempotency check inside the critical section, two branches still run sequentially and double-commit. Therefore, `custom_fn.rs` distinguishes the two:
+       - Inject a **single-use `assumed_permit`** for G4 **only** when (a) all competing call sites reference the **same** non-local lock identity (module-level, class/struct attribute, or `policy/`/`trusted/guards/`) **and** (b) the lock critical section encloses a check-then-set per-turn committed/idempotency guard (or an explicit `--spec` `axioms:` entry with `kind: "at_most_once_guard"` covers it).
+       - Model a plain non-local lock *without* an enclosed per-turn guard only as a **reusable mutex** (acquired on entry, returned on release), so Z3 still catches sequential double-commits.
+       - Explicitly **reject function-local locks** (`lock = asyncio.Lock()` created inside the function body, giving every call a fresh lock) as a real bug rather than suppressing anything.
+       - Log every auto-injected `assumed_permit` under `assumed` (never `proven`) in the receipt and set `tainted: true`, `taint_flags: ["untested_assumed_guard"]` unless backed by a concurrency/mutant test.
+3. **Opaque custom functions (out-of-band `axioms:` in `--spec`):**
+   - When a custom node uses dynamic dispatch or external libraries that `tree-sitter` cannot inspect reliably, default-deny marks it `unverified` with `tainted: true` and `taint_flags: ["opaque_custom_node"]` rather than silently guessing.
+   - Teams declare reviewable guard or node contracts in the out-of-band `--spec` `axioms:` block (`target`, `kind: at_most_once_guard | opaque_node_contract`, `mechanism`, `verified_by_test`, plus optional `writes` and `routes` when `kind: "opaque_node_contract"`) with zero decorators or annotations in `agents/`. The lowerer injects the declared permit/effects into `PetriNetIr` and copies the exact axiom + backing test verbatim into `receipt.assumed`.
+   - Adopting `adk-libpetri`'s executor natively upgrades a permit from `assumed` (hand-written lock or axiom) to `proven` (enforced structurally by the runtime net).
+
 ---
 
 ## 4. Architecture Layout Inside This Monorepo
@@ -218,9 +256,10 @@ rust/
           receipt.rs                         # Reads/validates/writes VerificationReceipt JSON & Markdown
           extractors/
             mod.rs                           # GraphExtractor trait: repo AST/artifacts -> PetriNetIr
+            custom_fn.rs                     # Custom router/node AST lowerer (hidden writes, gather, loops, non-local vs. local locks, --spec axioms)
             adk_yaml.rs                      # adk-libpetri YAML/JSON blueprint parser
             adk_ast.rs                       # tree-sitter extractor for ADK Python, Go, TS, Java workflows
-            langgraph.rs                     # LangGraph Py/TS extractor (tree-sitter + get_graph() JSON + State key race checker)
+            langgraph.rs                     # LangGraph Py/TS extractor (tree-sitter + test-exported get_graph() JSON + State key race checker)
     codehealth/
       analyzer/
         src/
@@ -286,7 +325,7 @@ message VerificationReceipt {
   repeated ViolatedClaim violated = 10;
   repeated string assumed = 11;
   repeated string unverified = 12;
-  repeated string taint_flags = 13;        // e.g. "unexecuted_model", "dynamic_routing", "approximated_nodes"
+  repeated string taint_flags = 13;        // e.g. "unexecuted_model", "dynamic_routing", "dynamic_route_target", "opaque_internal_concurrency", "opaque_custom_node", "untested_assumed_guard", "approximated_nodes"
   repeated BoundaryViolation boundary_violations = 14;
   optional double guard_mutation_score_pct = 15; // % of mutants rejected (0..100)
   optional bool trace_conformance_passed = 16;   // true when runtime traces conform to verified Petri IR
@@ -304,12 +343,13 @@ Make verification ready in under 2 minutes during onboarding via `codehealth doc
 1. **What `codehealth doctor --json` reports under `agent_verification`:**
    - **Embedded Z3 solver check:** Confirms statically-linked Z3 (`z3-5.3.1-static`) initializes cleanly inside the binary (zero host `z3` install required) and reports `solver_ready: true`.
    - **Framework & graph discovery:** Scans repo manifests and ASTs for `adk_python`, `adk_go`, `adk_ts`, `adk_java`, `langgraph_py`, `langgraph_ts`, `langchain_py`, `langchain_ts`, plus optional `adk-libpetri` (only flagged as informational/optional for Python ADK v2).
-   - **Candidate structures:** Lists discovered `StateGraph` / `Workflow` entrypoints, candidate protected policy dirs (`trusted/`, `policy/`), irreversible/write tool names, existing `.codehealth/invariants.yaml` or `--spec` path, mutant fixtures, and runtime trace files (`.codehealth/traces/*.jsonl`).
+   - **Scaffolding & readiness checks (pass/warn with concrete remediation):** Explicitly checks whether the repo has (a) an out-of-band `--spec` / `.codehealth/invariants.yaml`, (b) a protected `policy/` or `trusted/` directory (with `guards/` and `mutants/`), (c) discovered `StateGraph`/`Workflow` entrypoints and irreversible tool names covered by the spec, and (d) runtime trace logs (`.codehealth/traces/*.jsonl`). Any missing piece surfaces as a structured `doctor` finding pointing directly to `/codehealth setup` to scaffold it.
 2. **What `/codehealth setup` (`skills/codehealth/references/setup-wizard.md`) walks the user through:**
-   - **Step 1 (Confirm detected framework & TCB boundaries):** Shows detected framework(s) and asks whether to enable Tier A (TCB boundaries + receipts) or Tier A + Tier B (embedded Z3 control-flow proofs on the vanilla ADK/LangGraph graph).
-   - **Step 2 (Scaffold out-of-band invariant spec):** Writes a starter `invariants.yaml` either to `.codehealth/invariants.yaml` (automatically excluded via `.git/info/exclude`, zero repo pollution) OR to a user-chosen external path (`~/policies/<project>.yaml`) referenced in `.codehealth/config.yaml` (`agent_stack.spec_path`), pre-filled with the detected framework's forbidden imports, loop targets, write tools, and starter `assumptions`.
-   - **Step 3 (Optional trace conformance & mutants):** Offers a copy-pasteable 10-line callback snippet for the user's native test suite (`pytest` / `vitest` / `go test`) to emit `.codehealth/traces/*.jsonl` so Tier B clears the `"unexecuted_model"` taint flag on vanilla LangGraph / ADK Go / TS / Java, plus optional starter negative mutant fixtures.
-   - **Step 4 (Immediate smoke check):** Runs `codehealth verify --repo .` at the end of `/codehealth setup` and displays the generated `VerificationReceipt` (`proven`, `violated`, `assumed`, `taint_flags`) so the user sees embedded Z3 working immediately.
+   - **Step 1 (Scope & Tier choice):** Shows detected framework(s) and missing verification scaffolding from `doctor --json`, and asks whether to enable Tier A (TCB boundaries + receipts) or Tier A + Tier B (embedded Z3 control-flow proofs on the vanilla ADK/LangGraph graph).
+   - **Step 2 (Scaffold `--spec` automatically):** Creates or repairs an out-of-band `invariants.yaml` at `.codehealth/invariants.yaml` (automatically excluded via `.git/info/exclude`, zero repo pollution) OR a user-chosen external path (`~/policies/<project>.yaml`) referenced in `.codehealth/config.yaml` (`agent_stack.spec_path`), pre-filled with the detected framework's forbidden imports (including dynamic-loader/I/O denylist), detected loops/irreversible tools, and starter `axioms` / `assumptions`.
+   - **Step 3 (Scaffold `policy/` or `trusted/` directory on confirmation):** If no protected TCB directory exists yet, offers to create `policy/` (or `trusted/`) containing a starter `guards/` module, starter fail-closed `mutants/` fixtures, and an optional `CODEOWNERS` entry snippet. Always asks explicit human confirmation before creating tracked files in a target repository so local-only repos stay untouched unless opted in.
+   - **Step 4 (Trace helper & immediate verification):** Offers a copy-pasteable (or auto-wired, on confirmation) trace-callback snippet for the repo's native test suite (`pytest` / `vitest` / `go test`) to emit `.codehealth/traces/*.jsonl` so Tier B clears `"unexecuted_model"` taint, then runs `codehealth verify --repo .` immediately and displays the generated `VerificationReceipt` (`proven`, `violated`, `assumed`, `taint_flags`).
+   - **Trust-boundary rule for scaffolding:** The skill ONLY scaffolds or edits `--spec` and `policy/`/`trusted/` during explicit human-approved `/codehealth setup` runs, NEVER silently during normal coding or `/codehealth audit` runs.
 
 ### 6.2 Phase A (Zero Wire-Schema Changes) & Phase B (Optional Promotion)
 
@@ -343,9 +383,10 @@ Execute phases strictly in order. Do NOT advance until each phase's gate passes.
    - `bazel test //rust/libs/platform/verify/...` passes 100% (proves permit-guarded commit is `UNSAT`, inhibitor-only double-commit returns concrete counterexample trace, bounded loop proves termination, trace conformance catches an undocumented transition, mutants fail closed).
    - `bazel query 'deps(//rust/libs/platform/verify/...)' | grep codehealth` returns **0 matches**.
 
-### Phase 2: Multi-Framework Extractors (`extractors/{adk_yaml,adk_ast,langgraph}.rs`)
-1. Implement `adk_yaml.rs` (Petri YAML blueprints), `langgraph.rs` (LangGraph Py/TS `StateGraph` AST + `get_graph()` JSON + parallel `State` key write-race checker + default-deny on unannotated `Command(goto=...)`/`Send`), and `adk_ast.rs` (ADK Py/Go/TS/Java `tree-sitter` extractor).
-2. **Gate:** `bazel test //rust/libs/platform/verify/...` passes golden fixture tests across all 6 Tier B flavors + LangChain Tier A TCB boundary tests.
+### Phase 2: Multi-Framework Extractors & Custom Function Lowerer (`extractors/{custom_fn,adk_yaml,adk_ast,langgraph}.rs`)
+1. Implement `custom_fn.rs` (custom router `Literal`/`Enum` `xor` lowering + `dynamic_route_target` taint, hidden side-effect/state-write detection, static `asyncio.gather`/`Promise.all` lowering + `opaque_internal_concurrency` taint, bounded vs. `while True:` `unbounded_internal_loop`, reusable-mutex vs. same-lock+per-turn-guard `assumed_permit` lowering with explicit rejection of function-local locks, and `--spec` `axioms:` refinement for `at_most_once_guard` and `opaque_node_contract`).
+2. Implement `adk_yaml.rs` (Petri YAML blueprints), `langgraph.rs` (LangGraph Py/TS `StateGraph` AST + test-exported `.codehealth/graphs/*.json` + parallel `State` key write-race checker + default-deny on unannotated `Command(goto=...)`/`Send`), and `adk_ast.rs` (ADK Py/Go/TS/Java `tree-sitter` extractor).
+3. **Gate:** `bazel test //rust/libs/platform/verify/...` passes golden fixture tests across all 6 Tier B flavors, LangChain Tier A TCB boundary tests, and custom-function regression tests (proving function-local `asyncio.Lock()` is rejected, plain shared lock without per-turn guard still fails G4 on sequential double-commit, same shared lock + per-turn guard logs under `assumed` with `untested_assumed_guard` unless test-backed, `while True:` fails, and `--spec` `axioms:` inject cleanly).
 
 ### Phase 3: Standalone CLI Integration (`codehealth verify` + Stage 4a `agent_verify.rs`)
 *(Prerequisite: `rust/libs/codehealth/analyzer` and `rust/tools/codehealth` from `projects/code-health-design-doc.md` Phase 3 exist.)*
