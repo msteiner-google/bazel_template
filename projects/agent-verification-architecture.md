@@ -43,7 +43,7 @@ Do not attempt to formally verify LLM output semantics ("is the summary helpful?
 
 1. **Zero Bazel and zero code pollution in target repos:** Target repos need NO Bazel files, NO verification decorators, and NO comments inside agent code. Invariants live out-of-band in an external `--spec <policy.yaml>` file (or gitignored `.codehealth/invariants.yaml` via `.git/info/exclude`).
 2. **One statically-linked standalone binary:** Z3 is statically linked into `codehealth` inside this Bazel monorepo via BCR `bazel_dep(name = "z3", version = "5.3.1")`. End users need zero `z3` installation on `PATH`.
-3. **One-way TCB dependency boundary (9 languages):** Files inside `protected_paths` (e.g., `trusted/**`, `policy/**`) MUST NOT import untrusted agent/prompt code or LLM/framework SDKs. Enforced natively by `codehealth` over `tree-sitter` + `dsm.rs`.
+3. **One-way TCB dependency boundary (9 languages, transitive + I/O denylist):** Files inside `protected_paths` (e.g., `trusted/**`, `policy/**`) MUST NOT directly or **transitively** import untrusted agent/prompt code or LLM/framework SDKs (preventing indirect leaks like `policy/guard.py -> utils/helper.py -> google.genai`). Enforced natively by `codehealth` over `tree-sitter` + `dsm.rs`. *Static-analysis limitation & mitigation:* AST import scanning cannot see dynamic module loading (`importlib.import_module`) or raw HTTP/CLI calls to an LLM endpoint, so policies MUST also forbid dynamic loaders and raw network/subprocess modules (`importlib`, `subprocess`, `httpx*`, `requests*`, `child_process`, `os/exec`, `net/http`) inside `protected_paths` to keep TCB guards purely deterministic.
 4. **Default-deny & fail-closed mutants:** Reject unmodeled/dynamic nodes (e.g., unannotated LangGraph `Command(goto=...)`, dynamic `Send(...)`, ADK `mode='task'`) unless explicitly allowlisted (which sets a taint flag in the receipt). Every invariant MUST have a negative mutant that `codehealth verify` proves is REJECTED.
 5. **Trace conformance for non-Petri runtimes (Tier B):** Whenever the live runtime is stock LangGraph or ADK Go/TS/Java (rather than `adk-libpetri`'s executable Python Petri runtime), static extraction alone MUST be marked `tainted: ["unexecuted_model"]` unless trace-conformance tests replay recorded runtime traces against the proven Petri IR and confirm every trace is a legal firing sequence.
 
@@ -65,13 +65,16 @@ policy_name: "refund-agent-safety"
 # Optional override; auto-detected from repo manifests when omitted
 framework: "auto"                            # auto | adk_python | adk_java | adk_go | adk_ts | langgraph_py | langgraph_ts | langchain_py | langchain_ts
 
-# 1. Architecture / TCB isolation (Tier A: checked via tree-sitter + dsm.rs across all 9 languages)
+# 1. Architecture / TCB isolation (Tier A: transitive check via tree-sitter + dsm.rs across all 9 languages)
 boundaries:
   - name: "policy_tcb_isolated_from_llm"
     protected_paths: ["policy/**", "trusted/**"]
+    check_transitive: true                   # catches indirect leaks: policy/ -> utils/ -> agents/
     forbid_imports_matching:
+      # Untrusted agent & prompt code
       - "agents/**"
       - "prompts/**"
+      # LLM & agent frameworks
       - "google.adk*"
       - "google.genai*"
       - "google.golang.org/adk*"
@@ -80,6 +83,14 @@ boundaries:
       - "langgraph*"
       - "langchain*"
       - "@langchain/*"
+      # Close static-analysis blind spots (dynamic imports & raw network/subprocess I/O)
+      - "importlib"
+      - "subprocess"
+      - "httpx*"
+      - "requests*"
+      - "child_process"
+      - "os/exec"
+      - "net/http"
 
 # 2. Control-flow, state & side-effect invariants (Tier B: proved by embedded Z3 over shared Petri IR)
 control_flow:
