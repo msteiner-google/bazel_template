@@ -43,9 +43,9 @@ Do not attempt to formally verify LLM output semantics ("is the summary helpful?
 
 1. **Zero Bazel and zero code pollution in target repos:** Target repos need NO Bazel files, NO verification decorators, and NO comments inside agent code. Invariants live out-of-band in an external `--spec <policy.yaml>` file (or gitignored `.codehealth/invariants.yaml` via `.git/info/exclude`).
 2. **One statically-linked standalone binary:** Z3 is statically linked into `codehealth` inside this Bazel monorepo via BCR `bazel_dep(name = "z3", version = "5.3.1")`. End users need zero `z3` installation on `PATH`.
-3. **One-way TCB dependency boundary (9 languages, transitive + I/O denylist):** Files inside `protected_paths` (e.g., `trusted/**`, `policy/**`) MUST NOT directly or **transitively** import untrusted agent/prompt code or LLM/framework SDKs (preventing indirect leaks like `policy/guard.py -> utils/helper.py -> google.genai`). Enforced natively by `codehealth` over `tree-sitter` + `dsm.rs`. *Static-analysis limitation & mitigation:* AST import scanning cannot see dynamic module loading (`importlib.import_module`) or raw HTTP/CLI calls to an LLM endpoint, so policies MUST also forbid dynamic loaders and raw network/subprocess modules (`importlib`, `subprocess`, `httpx*`, `requests*`, `child_process`, `os/exec`, `net/http`) inside `protected_paths` to keep TCB guards purely deterministic.
-4. **Default-deny & fail-closed mutants:** Reject unmodeled/dynamic nodes (e.g., unannotated LangGraph `Command(goto=...)`, dynamic `Send(...)`, ADK `mode='task'`) unless explicitly allowlisted (which sets a taint flag in the receipt). Every invariant MUST have a negative mutant that `codehealth verify` proves is REJECTED.
-5. **Trace conformance for non-Petri runtimes (Tier B):** Whenever the live runtime is stock LangGraph or ADK Go/TS/Java (rather than `adk-libpetri`'s executable Python Petri runtime), static extraction alone MUST be marked `tainted: ["unexecuted_model"]` unless trace-conformance tests replay recorded runtime traces against the proven Petri IR and confirm every trace is a legal firing sequence.
+3. **One-way TCB dependency boundary (9 languages, unscoped transitive + I/O denylist):** Files inside `protected_paths` (e.g., `trusted/**`, `policy/**`) MUST NOT directly or **transitively** import untrusted agent/prompt code or LLM/framework SDKs (preventing indirect leaks like `policy/guard.py -> utils/helper.py -> google.genai`). Because Stage 2 `dsm.rs` records only internal file-to-file edges over scoped `include_globs`, `agent_verify.rs` MUST run an **unscoped** repo pass over `protected_paths` and all transitively reachable files (ignoring `scope.include_globs` and generated-file filters), audit per-file `FileAnalysis.imports` (internal + external packages), and **fail closed** on unresolved internal imports inside `protected_paths`. *AST & static-analysis mitigations:* Extend `.scm`/AST captures beyond `import_statement` to catch `require()`, JS/TS dynamic `import()`, Python `__import__()`, and `os.system`/`os.popen`, and forbid dynamic loaders and raw network/subprocess modules (`importlib*`, `subprocess`, `urllib*`, `http.client`, `socket`, `aiohttp*`, `httpx*`, `requests*`, `child_process`, `os/exec`, `net/http`) inside `protected_paths`.
+4. **Default-deny & fail-closed mutants:** Reject unmodeled/dynamic nodes (e.g., unannotated LangGraph `Command(goto=...)`, dynamic `Send(...)`, ADK `mode='task'`) unless explicitly allowlisted (which sets `tainted: true` and adds a taint flag in the receipt). Every invariant MUST have a negative mutant that `codehealth verify` proves is REJECTED.
+5. **Trace conformance for non-Petri runtimes (Tier B):** Whenever the live runtime is stock LangGraph or ADK Go/TS/Java (rather than `adk-libpetri`'s executable Python Petri runtime), static extraction alone MUST set `tainted: true` and `taint_flags: ["unexecuted_model"]` unless trace-conformance tests replay recorded runtime traces against the proven Petri IR and confirm every trace is a legal firing sequence.
 
 ---
 
@@ -65,11 +65,12 @@ policy_name: "refund-agent-safety"
 # Optional override; auto-detected from repo manifests when omitted
 framework: "auto"                            # auto | adk_python | adk_java | adk_go | adk_ts | langgraph_py | langgraph_ts | langchain_py | langchain_ts
 
-# 1. Architecture / TCB isolation (Tier A: transitive check via tree-sitter + dsm.rs across all 9 languages)
+# 1. Architecture / TCB isolation (Tier A: unscoped transitive check via FileAnalysis.imports + internal graph across all 9 languages)
 boundaries:
   - name: "policy_tcb_isolated_from_llm"
     protected_paths: ["policy/**", "trusted/**"]
-    check_transitive: true                   # catches indirect leaks: policy/ -> utils/ -> agents/
+    check_transitive: true                   # walks unscoped internal edges + FileAnalysis.imports on every reachable file
+    fail_on_unresolved_internal: true        # fail closed if an internal import inside protected_paths cannot be resolved
     forbid_imports_matching:
       # Untrusted agent & prompt code
       - "agents/**"
@@ -83,14 +84,24 @@ boundaries:
       - "langgraph*"
       - "langchain*"
       - "@langchain/*"
-      # Close static-analysis blind spots (dynamic imports & raw network/subprocess I/O)
-      - "importlib"
+      # Close static-analysis blind spots (dynamic loaders & raw network/subprocess I/O)
+      - "importlib*"
       - "subprocess"
+      - "urllib*"
+      - "http.client"
+      - "socket"
+      - "aiohttp*"
       - "httpx*"
       - "requests*"
       - "child_process"
       - "os/exec"
       - "net/http"
+    forbid_calls_matching:                   # AST call-expression checks beyond import statements
+      - "__import__"
+      - "os.system"
+      - "os.popen"
+      - "require"
+      - "import()"                           # JS/TS dynamic import expressions
 
 # 2. Control-flow, state & side-effect invariants (Tier B: proved by embedded Z3 over shared Petri IR)
 control_flow:
@@ -110,7 +121,7 @@ control_flow:
     - name: "at_most_one_refund_per_turn"
       tool: "issue_refund"                   # irreversible tool / transition name
       max_executions_per_turn: 1             # G4: Z3 proves place_bound <= 1 (requires permit token, not status check)
-      must_precede:
+      preceded_by:
         - "verify_refund_policy"
         - "human_approval"
 
@@ -119,7 +130,7 @@ control_flow:
 
 # 3. Fail-closed negative fixtures (mutants) checked by `codehealth verify`
 mutants:
-  paths: ["trusted/mutants/**", ".verification/mutants/**"]
+  paths: ["policy/mutants/**", "trusted/mutants/**", ".verification/mutants/**"]
   require_all_rejected: true                 # exit non-zero if ANY mutant passes Z3 or guard checks
 
 # 4. Runtime trace conformance (required for Tier B on LangGraph & ADK Go/TS/Java to clear "unexecuted_model" taint)
@@ -127,7 +138,7 @@ trace_conformance:
   trace_globs: [".codehealth/traces/*.jsonl"]
   require_conformance: false                 # set true in CI once differential/trace tests emit execution traces
 
-# 5. Explicit assumptions (copied verbatim into verification-receipt.json; empty list triggers warning)
+# 5. Explicit assumptions (copied verbatim into .codehealth/agent-verification-receipt.json; empty list triggers warning)
 assumptions:
   - "issue_refund API is idempotent on idempotency_key"
   - "External IAM caps refund service account at <= $500 per call"
@@ -149,9 +160,9 @@ codehealth verify --repo ./my-agent --emit-receipt .codehealth/agent-verificatio
 
 | Capability | ADK Python v2 | LangGraph (Py & TS) | ADK Go / TS / Java | LangChain (LCEL / `AgentExecutor`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier A: TCB boundary audit (`dsm.rs`)** | Native | Native | Native | Native |
+| **Tier A: Unscoped transitive TCB boundary audit (`FileAnalysis.imports` + internal graph)** | Native | Native | Native | Native |
 | **Tier A: Out-of-band `--spec` + Proto3 receipt + mutants** | Native | Native | Native | Native |
-| **Tier B: Graph extraction -> Shared Petri IR** | `adk-libpetri` YAML / `tree-sitter` | `StateGraph` (`tree-sitter` or `get_graph()` JSON export) | `tree-sitter` (`Sequential` / `Parallel` / `Loop` / transfers) | Out of scope (linear chains / opaque single loop; Tier A only) |
+| **Tier B: Graph extraction -> Shared Petri IR** | `adk-libpetri` YAML / `tree-sitter` | `tree-sitter` `StateGraph` (or optional test-exported `get_graph()` JSON) | `tree-sitter` (`Sequential` / `Parallel` / `Loop` / transfers) | Out of scope (linear chains / opaque single loop; Tier A only) |
 | **Tier B: Shared-state concurrency race check** | `Session.state` write-only egress check | Disjoint `State` key / commutative reducer check across parallel branches | `Session.state` write-only egress check | N/A |
 | **Tier B: Embedded Z3 proofs** | Native (embedded Z3) | Native (embedded Z3) | Native (embedded Z3) | `max_iterations` static check only |
 | **Tier B: Model-to-runtime grounding** | Executable `PetriWorkflow`/`PetriNet` + diff/foil tests | Runtime trace conformance replay (`traces/*.jsonl` vs Petri IR) | Runtime trace conformance replay (`traces/*.jsonl` vs Petri IR) | Native unit / guard-mutant tests |
@@ -160,19 +171,19 @@ codehealth verify --repo ./my-agent --emit-receipt .codehealth/agent-verificatio
 
 Users do **NOT** need `adk-libpetri`'s executor runtime. Vanilla ADK (Python, Go, TypeScript, Java) and vanilla LangGraph (Python, TypeScript) are first-class targets: `codehealth verify` extracts the workflow graph directly into the shared Petri IR and runs embedded Z3 on it with zero runtime swap.
 
-- **What vanilla ADK / LangGraph + Z3 proves directly:** Reachability and ordering (`must_precede`), loop termination (`max_iterations` / `recursion_limit`), exhaustive routing (`_unknown` branch), DAG at-most-once side effects (when the commit sits after a fan-in join), and parallel `State` key write-race freedom.
+- **What vanilla ADK / LangGraph + Z3 proves directly:** Reachability and ordering (`preceded_by`), loop termination (`max_iterations` / `recursion_limit`), exhaustive routing (`_unknown` branch), DAG at-most-once side effects (when the commit sits after a fan-in join), and parallel `State` key write-race freedom.
 - **Handling concurrent races without `adk-libpetri`'s executor:** Either (1) move the irreversible tool call *after* a fan-in join node (structurally provable by Z3 in vanilla ADK/LangGraph), or (2) wrap the tool in a deterministic single-use permit / mutex guard inside `policy/` or `trusted/guards/`, document it in `assumptions:`, and verify it with a negative mutant.
 - **When `adk-libpetri`'s executor is optional:** Only needed if a Python ADK v2 team explicitly wants a Petri-net runtime to execute exotic concurrency primitives (race-to-first-commit, K-of-N quorum, timed `DropLate` abort ladders) natively.
 
 ### Framework-Specific Tier B Rules
 
 1. **LangGraph (Python & TypeScript):**
-   - Extract `StateGraph` (`add_node`, `add_edge`, `add_conditional_edges`, `interrupt()`, `END`) either statically via `tree-sitter` (`python.scm` / `typescript.scm`) OR by ingesting a lightweight JSON graph dump produced by `app.get_graph().to_json()` during the target repo's test run.
-   - **Default-deny on dynamic routing:** Reject unannotated `Command(goto=...)` or dynamic `Send(...)` fan-outs unless target nodes are statically declared (`Command[Literal["node_a", "node_b"]]` / `ends={...}`), or mark receipt `tainted: ["dynamic_routing"]`.
+   - `codehealth verify` runs 100% statically via `tree-sitter` (`add_node`, `add_edge`, `add_conditional_edges`, `interrupt()`, `END`) and **never imports or executes target repository code**. Optionally, the user's own test suite may export `app.get_graph().to_json()` to `.codehealth/graphs/*.json` (alongside `.codehealth/traces/*.jsonl`) for `codehealth verify` to ingest statically without executing untrusted code.
+   - **Default-deny on dynamic routing:** Reject unannotated `Command(goto=...)` or dynamic `Send(...)` fan-outs unless target nodes are statically declared (`Command[Literal["node_a", "node_b"]]` / `ends={...}`), or set `tainted: true` and `taint_flags: ["dynamic_routing"]` in the receipt.
    - **State write-race check:** Verify that nodes reachable concurrently in a parallel fan-out either write disjoint `State` keys or target keys annotated with an associative/commutative reducer (e.g. `Annotated[list, operator.add]`).
 2. **ADK Go / TypeScript / Java:**
    - Extract `SequentialAgent`, `ParallelAgent`, `LoopAgent`, and sub-agent transfer edges via `tree-sitter` (`go.scm`, `typescript.scm`, `java.scm`) into the same Petri IR -> embedded Z3.
-   - Emit `taint_flags: ["unexecuted_model"]` until runtime trace logs (`.codehealth/traces/*.jsonl`) are replayed against the verified Petri IR via `platform_verify::trace_conformance` and pass 100%.
+   - Set `tainted: true` and `taint_flags: ["unexecuted_model"]` in the receipt until runtime trace logs (`.codehealth/traces/*.jsonl`) are replayed against the verified Petri IR via `platform_verify::trace_conformance` and pass 100%.
 3. **Classic LangChain (`LCEL` / `AgentExecutor`):**
    - Keep at **Tier A** (TCB import boundary + `trusted/` pre-commit tool guards + guard mutants + static `max_iterations` check). Do not force linear `prompt | llm | parser` chains into Petri nets.
 
@@ -213,7 +224,7 @@ rust/
     codehealth/
       analyzer/
         src/
-          agent_verify.rs                    # Stage 4a adapter wiring dsm.rs + platform_verify + cache.rs
+          agent_verify.rs                    # Stage 4a adapter: unscoped FileAnalysis.imports boundary pass + composite cache + platform_verify
           config.rs                          # Extends AgentStackConfig (spec_path, blueprint_globs, trace_globs, require_agent_proofs)
           doctor.rs                          # Detects ADK (Py/Go/TS/Java), LangGraph (Py/TS), LangChain (Py/TS) & spec readiness
           pipeline.rs                        # Writes .codehealth/agent-verification-receipt.json + local-audit.json["agent_verification"]
@@ -303,11 +314,17 @@ Make verification ready in under 2 minutes during onboarding via `codehealth doc
 ### 6.2 Phase A (Zero Wire-Schema Changes) & Phase B (Optional Promotion)
 
 - **Phase A (Zero Wire-Schema Changes):**
-  - `codehealth verify` runs standalone; `codehealth analyze` invokes Stage 4a (`agent_verify.rs`) memoized by blob SHA, writes `.codehealth/agent-verification-receipt.json` (gitignored via `.git/info/exclude`), embeds `agent_verification` in `.codehealth/local-audit.json`, renders an untruncated **Agent Control-Flow Verification & TCB Audit** section in `.codehealth/CODEHEALTH_LOCAL.md`, and gates Handoff Readiness when `require_agent_proofs == true` (overridable via `codehealth set-handoff-override --rationale "..."`).
+  - `codehealth verify` runs standalone; `codehealth analyze` invokes Stage 4a (`agent_verify.rs`) using per-file blob-SHA caching strictly for AST/Petri-IR extraction and a **composite SHA-256 cache key** over `--spec`, all participating source/dependency files, mutants, and `.codehealth/traces/*.jsonl` for whole-graph verification. Writes `.codehealth/agent-verification-receipt.json` (gitignored via `.git/info/exclude`), embeds `agent_verification` in `.codehealth/local-audit.json`, and renders an untruncated **Agent Control-Flow Verification & TCB Audit** section in `.codehealth/CODEHEALTH_LOCAL.md`.
+  - When `require_agent_proofs == true`, Phase A enforces **local CLI/CI gating only** (non-zero exit from `codehealth verify` + local blocker callout in `CODEHEALTH_LOCAL.md`, overridable via `codehealth set-handoff-override --rationale "..."`); Zone C BigQuery `v_project_latest.handoff_ready` only reflects the existing 6 wire fields until Phase B promotes the fields to the wire/views.
   - `skills/codehealth/SKILL.md` reads `local-audit.json["agent_verification"]` into `short_summary` / `findings_summary` so violations appear on the dashboard immediately.
 - **Phase B (Optional Wire Promotion):**
-  - Immediately reuse existing `optional double mutation_score_pct` (field 28 in `proto/codehealth/v1/report.proto`) for `guard_mutation_score_pct` (zero schema changes).
-  - Optionally add 3 flat `optional int64` fields ONCE to `proto/codehealth/v1/report.proto`: `agent_claims_proven_count = 48`, `agent_claims_violated_count = 49`, `agent_tcb_violation_count = 50` (never traces, raw YAML, or tool args), enforced by `//rust/libs/codehealth/schema:cross_layer_contract_test`.
+  - Keep M10 `mutation_score_pct` (field 28 in `proto/codehealth/v1/report.proto`) strictly reserved for sampled Red-hotspot test-suite mutation testing so policy mutant rejection rates never collide with or misreport M10 test mutation coverage.
+  - Promote 4 dedicated flat `optional` numeric fields ONCE to `proto/codehealth/v1/report.proto` (never traces, raw YAML, or tool args):
+    - `optional int64 agent_claims_proven_count = 48;`
+    - `optional int64 agent_claims_violated_count = 49;`
+    - `optional int64 agent_tcb_violation_count = 50;`
+    - `optional double agent_guard_mutation_score_pct = 51;`
+  - Update in lockstep: `rust/libs/codehealth/schema/src/lib.rs`, `infra/terraform/codehealth/sql/repo_snapshots.sql`, `infra/terraform/codehealth/bigquery.tf`, the Authorized Views (`v_project_daily.sql`, `v_project_latest.sql`, `v_my_repos.sql`, which use explicit column projections + `handoff_ready` SQL), `rust/libs/codehealth/sources/`, and `ts/apps/codehealth/dashboard/` (enforced mechanically by `//rust/libs/codehealth/schema:cross_layer_contract_test`).
 
 ---
 
@@ -339,8 +356,7 @@ Execute phases strictly in order. Do NOT advance until each phase's gate passes.
    - **Zero-Bazel standalone binary E2E test:** Copy `bazel-bin/rust/tools/codehealth/codehealth` to `/tmp` and run it against two plain non-Bazel fixture repos (one Python ADK, one LangGraph) with an external `--spec /tmp/policy.yaml` file (zero verification annotations inside either repo); confirm exit code `0` on clean fixtures and non-zero with concrete counterexample traces / boundary violations when mutated.
 
 ### Phase 4: Optional Phase B Wire-Schema Promotion
-1. Populate `mutation_score_pct` from `guard_mutation_score_pct`.
-2. Optionally add `agent_claims_proven_count`, `agent_claims_violated_count`, and `agent_tcb_violation_count` to `proto/codehealth/v1/report.proto` + `codehealth_schema` + Terraform DDL + dashboard UI, and verify `bazel test //...` passes 100%.
+1. When ready to track agent verification trends in the dashboard, add `agent_claims_proven_count`, `agent_claims_violated_count`, `agent_tcb_violation_count`, and `agent_guard_mutation_score_pct` (keeping M10 `mutation_score_pct` separate) to `proto/codehealth/v1/report.proto`, update `codehealth_schema`, `infra/terraform/codehealth/` (including Authorized Views `v_project_{daily,latest}.sql` and `v_my_repos.sql`), `codehealth_sources`, and `ts/apps/codehealth/dashboard`, and verify `bazel test //...` passes 100%.
 
 ---
 
