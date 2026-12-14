@@ -1,5 +1,6 @@
 use crate::rollup::{
-    PortfolioResponse, RepoSnapshotView, WeeklyPortfolioPoint, health_tier_for,
+    PortfolioResponse, RepoSnapshotView, WeeklyPortfolioPoint, build_repo_snapshot_view,
+    health_tier_for,
 };
 use crate::{DashboardDataSource, SourceError};
 use async_trait::async_trait;
@@ -92,75 +93,47 @@ struct BqSnapshotRow {
     handoff_ready: Option<bool>,
 }
 
+fn bq_row_handoff_ready(r: &BqSnapshotRow) -> bool {
+    if let Some(ready) = r.handoff_ready {
+        return ready;
+    }
+    if r.handoff_override {
+        return true;
+    }
+    let zero_blockers = [
+        r.secrets_count,
+        r.hallucinated_pkg_count,
+        r.osv_vuln_count,
+        r.agent_stub_count,
+        r.agent_claims_violated_count.unwrap_or(0),
+        r.agent_tcb_violation_count.unwrap_or(0),
+    ]
+    .into_iter()
+    .all(|n| n == 0);
+    r.echs_score >= 6.5 && r.sqale_tdr_pct <= 10.0 && zero_blockers
+}
+
 impl From<BqSnapshotRow> for RepoSnapshotView {
     fn from(r: BqSnapshotRow) -> Self {
-        let ready = r.handoff_ready.unwrap_or_else(|| {
-            r.handoff_override
-                || (r.echs_score >= 6.5
-                    && r.sqale_tdr_pct <= 10.0
-                    && r.secrets_count == 0
-                    && r.hallucinated_pkg_count == 0
-                    && r.osv_vuln_count == 0
-                    && r.agent_stub_count == 0
-                    && r.agent_claims_violated_count.unwrap_or(0) == 0
-                    && r.agent_tcb_violation_count.unwrap_or(0) == 0)
-        });
+        let ready = bq_row_handoff_ready(&r);
         let tier = health_tier_for(r.echs_score).to_string();
-        Self {
+        build_repo_snapshot_view!(
+            r,
             snapshot_date: r.snapshot_date,
-            schema_version: r.schema_version,
-            captured_at: r.captured_at,
-            project_id: r.project_id,
-            repo_slot: r.repo_slot,
-            scope_mode: r.scope_mode,
-            analyzer_version: r.analyzer_version,
-            total_sloc: r.total_sloc,
-            echs_score: r.echs_score,
-            ai_friendliness_score: r.ai_friendliness_score,
-            sqale_tdr_pct: r.sqale_tdr_pct,
-            remediation_minutes: r.remediation_minutes,
-            ccog_high_risk_pct: r.ccog_high_risk_pct,
-            ccog_very_high_pct: r.ccog_very_high_pct,
-            unit_size_high_risk_pct: r.unit_size_high_risk_pct,
-            mccabe_high_risk_pct: r.mccabe_high_risk_pct,
-            clone_density_pct: r.clone_density_pct,
-            move_to_add_ratio: r.move_to_add_ratio,
-            dead_symbol_pct: r.dead_symbol_pct,
-            short_term_churn_14d_pct: r.short_term_churn_14d_pct,
-            red_hotspot_count: r.red_hotspot_count,
-            red_hotspot_sloc_pct: r.red_hotspot_sloc_pct,
-            propagation_cost_pct: r.propagation_cost_pct,
-            cyclic_component_count: r.cyclic_component_count,
-            temporal_coupling_pct: r.temporal_coupling_pct,
-            ai_authored_commit_pct: r.ai_authored_commit_pct,
-            branch_coverage_pct: r.branch_coverage_pct,
-            assertion_density_100loc: r.assertion_density_100loc,
-            mutation_score_pct: r.mutation_score_pct,
-            sast_high_per_kloc: r.sast_high_per_kloc,
-            secrets_count: r.secrets_count,
-            satd_per_kloc: r.satd_per_kloc,
-            agent_stub_count: r.agent_stub_count,
-            hallucinated_pkg_count: r.hallucinated_pkg_count,
-            osv_vuln_count: r.osv_vuln_count,
-            restricted_license_count: r.restricted_license_count,
-            agent_eval_coverage_pct: r.agent_eval_coverage_pct,
-            type_suppression_per_kloc: r.type_suppression_per_kloc,
-            silent_failure_count: r.silent_failure_count,
-            p50_change_size_loc: r.p50_change_size_loc,
-            large_change_pct: r.large_change_pct,
-            test_cochange_pct: r.test_cochange_pct,
-            top1_author_share_90d_pct: r.top1_author_share_90d_pct,
-            short_summary: r.short_summary,
-            findings_summary: r.findings_summary,
-            handoff_override: r.handoff_override,
-            handoff_override_rationale: r.handoff_override_rationale,
-            agent_claims_proven_count: r.agent_claims_proven_count,
-            agent_claims_violated_count: r.agent_claims_violated_count,
-            agent_tcb_violation_count: r.agent_tcb_violation_count,
-            agent_guard_mutation_score_pct: r.agent_guard_mutation_score_pct,
             handoff_ready: ready,
             health_tier: tier,
-        }
+            strings: {
+                schema_version: r.schema_version,
+                captured_at: r.captured_at,
+                project_id: r.project_id,
+                repo_slot: r.repo_slot,
+                scope_mode: r.scope_mode,
+                analyzer_version: r.analyzer_version,
+                short_summary: r.short_summary,
+                findings_summary: r.findings_summary,
+                handoff_override_rationale: r.handoff_override_rationale,
+            }
+        )
     }
 }
 

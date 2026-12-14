@@ -1,4 +1,4 @@
-use crate::ast_engine::FileAnalysis;
+use crate::ast_engine::{FileAnalysis, FunctionMetric};
 use crate::clones::ClonePair;
 use crate::git_mining::HotspotEntry;
 use crate::sast::SecretFinding;
@@ -6,9 +6,14 @@ use anyhow::{Context, Result};
 use codehealth_schema::{CodeHealthMetrics, HandoffGateResult, to_wire_json};
 use platform_verify::receipt::VerificationReceipt;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+
+const SQALE_GRADES: &[(f64, &str)] = &[(5.0, "A"), (10.0, "B"), (20.0, "C"), (50.0, "D")];
+
+const TIER_RANKS: &[(&str, usize)] = &[("▲ Red", 0), ("◆ Yellow", 1)];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionOffender {
@@ -74,42 +79,24 @@ pub fn write_reports(repo_root: &Path, ctx: &ReportContext<'_>) -> Result<Report
         .with_context(|| format!("failed to create {}", dir.display()))?;
 
     let wire_json = to_wire_json(ctx.metrics);
-
     let metrics_path = dir.join("metrics.json");
-    let metrics_pretty =
-        serde_json::to_string_pretty(&wire_json).context("serialize wire metrics.json")?;
-    std::fs::write(&metrics_path, metrics_pretty)
-        .with_context(|| format!("write {}", metrics_path.display()))?;
+    write_json_file(&metrics_path, &wire_json, "wire metrics.json")?;
 
     let priority_hotspots = build_priority_hotspots(ctx.analyses, ctx.hotspots);
-    let high_complexity_functions = collect_high_complexity_functions(ctx.analyses);
-    let oversized_functions = collect_oversized_functions(ctx.analyses);
+    let high_complexity = collect_high_complexity_functions(ctx.analyses);
+    let oversized = collect_oversized_functions(ctx.analyses);
 
-    let local_audit = LocalAuditReport {
-        metrics: wire_json,
-        handoff_gate: ctx.handoff_gate.clone(),
-        agent_proof_blocker: ctx.agent_proof_blocker.map(str::to_string),
-        hotspots: ctx.hotspots.to_vec(),
-        priority_hotspots: priority_hotspots.clone(),
-        high_complexity_functions: high_complexity_functions.clone(),
-        oversized_functions: oversized_functions.clone(),
-        clone_pairs: ctx.clone_pairs.to_vec(),
-        architecture_cycles: ctx.architecture_cycles.to_vec(),
-        secret_findings: ctx.secret_findings.to_vec(),
-        agent_verification: ctx.receipt.cloned(),
-    };
-    let local_audit_path = dir.join("local-audit.json");
-    let audit_pretty =
-        serde_json::to_string_pretty(&local_audit).context("serialize local-audit.json")?;
-    std::fs::write(&local_audit_path, audit_pretty)
-        .with_context(|| format!("write {}", local_audit_path.display()))?;
-
-    let markdown = render_local_markdown(
+    let local_audit = build_local_audit_report(
         ctx,
+        wire_json,
         &priority_hotspots,
-        &high_complexity_functions,
-        &oversized_functions,
+        &high_complexity,
+        &oversized,
     );
+    let local_audit_path = dir.join("local-audit.json");
+    write_json_file(&local_audit_path, &local_audit, "local-audit.json")?;
+
+    let markdown = render_local_markdown(ctx, &priority_hotspots, &high_complexity, &oversized);
     let markdown_path = dir.join("CODEHEALTH_LOCAL.md");
     std::fs::write(&markdown_path, markdown)
         .with_context(|| format!("write {}", markdown_path.display()))?;
@@ -121,28 +108,49 @@ pub fn write_reports(repo_root: &Path, ctx: &ReportContext<'_>) -> Result<Report
     })
 }
 
-fn sqale_grade(tdr_pct: f64) -> &'static str {
-    if tdr_pct <= 5.0 {
-        "A"
-    } else if tdr_pct <= 10.0 {
-        "B"
-    } else if tdr_pct <= 20.0 {
-        "C"
-    } else if tdr_pct <= 50.0 {
-        "D"
-    } else {
-        "E"
+fn write_json_file<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<()> {
+    let pretty =
+        serde_json::to_string_pretty(value).with_context(|| format!("serialize {label}"))?;
+    std::fs::write(path, pretty).with_context(|| format!("write {}", path.display()))
+}
+
+fn build_local_audit_report(
+    ctx: &ReportContext<'_>,
+    wire_json: serde_json::Value,
+    priority_hotspots: &[PriorityHotspotRow],
+    high_complexity: &[FunctionOffender],
+    oversized: &[FunctionOffender],
+) -> LocalAuditReport {
+    LocalAuditReport {
+        metrics: wire_json,
+        handoff_gate: ctx.handoff_gate.clone(),
+        agent_proof_blocker: ctx.agent_proof_blocker.map(str::to_string),
+        hotspots: ctx.hotspots.to_vec(),
+        priority_hotspots: priority_hotspots.to_vec(),
+        high_complexity_functions: high_complexity.to_vec(),
+        oversized_functions: oversized.to_vec(),
+        clone_pairs: ctx.clone_pairs.to_vec(),
+        architecture_cycles: ctx.architecture_cycles.to_vec(),
+        secret_findings: ctx.secret_findings.to_vec(),
+        agent_verification: ctx.receipt.cloned(),
     }
+}
+
+fn sqale_grade(tdr_pct: f64) -> &'static str {
+    SQALE_GRADES
+        .iter()
+        .find(|(limit, _)| tdr_pct <= *limit)
+        .map_or("E", |(_, grade)| *grade)
 }
 
 fn status_badge(echs: f64) -> &'static str {
     if echs >= 7.5 {
-        "● Healthy (Green)"
-    } else if echs >= 5.5 {
-        "◆ Watch (Yellow)"
-    } else {
-        "▲ At Risk (Red)"
+        return "● Healthy (Green)";
     }
+    if echs >= 5.5 {
+        return "◆ Watch (Yellow)";
+    }
+    "▲ At Risk (Red)"
 }
 
 fn format_commas(n: i64) -> String {
@@ -178,6 +186,65 @@ fn file_code_health(file: &FileAnalysis) -> f64 {
     ((score.clamp(1.0, 10.0)) * 100.0).round() / 100.0
 }
 
+fn classify_hotspot_tier(code_health: f64, commits_90d: usize, max_ccog: usize) -> &'static str {
+    if code_health < 4.5 && commits_90d >= 3 {
+        return "▲ Red";
+    }
+    if code_health < 7.5 || max_ccog >= 15 {
+        return "◆ Yellow";
+    }
+    "● Green"
+}
+
+fn tier_rank(tier: &str) -> usize {
+    TIER_RANKS
+        .iter()
+        .find(|(label, _)| *label == tier)
+        .map_or(2, |(_, rank)| *rank)
+}
+
+fn format_top_offenders(file: &FileAnalysis) -> Vec<String> {
+    let mut fns = file.functions.clone();
+    fns.sort_by(|a, b| b.ccog.cmp(&a.ccog).then_with(|| b.sloc.cmp(&a.sloc)));
+    fns.into_iter()
+        .filter(|f| f.ccog >= 10 || f.sloc > 50)
+        .take(3)
+        .map(|f| format!("`{}`:{} (CCog {}, {} SLOC)", f.name, f.start_line, f.ccog, f.sloc))
+        .collect()
+}
+
+fn build_hotspot_row(
+    file: &FileAnalysis,
+    commits_by_path: &HashMap<&str, usize>,
+) -> Option<PriorityHotspotRow> {
+    if file.is_test || !file.language.is_imperative() {
+        return None;
+    }
+    let max_ccog = file.functions.iter().map(|f| f.ccog).max().unwrap_or(0);
+    let commits_90d = *commits_by_path.get(file.path.as_str()).unwrap_or(&0);
+    let ch = file_code_health(file);
+    // Include files that are genuinely complex/large or have churn + complexity
+    if ch >= 8.0 && commits_90d < 3 && max_ccog < 15 {
+        return None;
+    }
+    Some(PriorityHotspotRow {
+        path: file.path.clone(),
+        code_health: ch,
+        commits_90d,
+        max_ccog,
+        sloc: file.sloc,
+        tier: classify_hotspot_tier(ch, commits_90d, max_ccog).to_string(),
+        top_offenders: format_top_offenders(file),
+    })
+}
+
+fn compare_hotspot_rows(a: &PriorityHotspotRow, b: &PriorityHotspotRow) -> Ordering {
+    tier_rank(&a.tier)
+        .cmp(&tier_rank(&b.tier))
+        .then_with(|| a.code_health.partial_cmp(&b.code_health).unwrap_or(Ordering::Equal))
+        .then_with(|| b.max_ccog.cmp(&a.max_ccog))
+}
+
 fn build_priority_hotspots(
     analyses: &[FileAnalysis],
     hotspots: &[HotspotEntry],
@@ -186,88 +253,51 @@ fn build_priority_hotspots(
         .iter()
         .map(|h| (h.path.as_str(), h.commits_90d))
         .collect();
-
-    let mut rows: Vec<PriorityHotspotRow> = Vec::new();
-    for file in analyses {
-        if file.is_test || !file.language.is_imperative() {
-            continue;
-        }
-        let max_ccog = file.functions.iter().map(|f| f.ccog).max().unwrap_or(0);
-        let commits_90d = *commits_by_path.get(file.path.as_str()).unwrap_or(&0);
-        let ch = file_code_health(file);
-
-        // Include files that are genuinely complex/large or have churn + complexity
-        if ch >= 8.0 && commits_90d < 3 && max_ccog < 15 {
-            continue;
-        }
-
-        let tier = if ch < 4.5 && commits_90d >= 3 {
-            "▲ Red".to_string()
-        } else if ch < 7.5 || max_ccog >= 15 {
-            "◆ Yellow".to_string()
-        } else {
-            "● Green".to_string()
-        };
-
-        let mut fns = file.functions.clone();
-        fns.sort_by(|a, b| b.ccog.cmp(&a.ccog).then_with(|| b.sloc.cmp(&a.sloc)));
-        let top_offenders: Vec<String> = fns
-            .into_iter()
-            .filter(|f| f.ccog >= 10 || f.sloc > 50)
-            .take(3)
-            .map(|f| format!("`{}`:{} (CCog {}, {} SLOC)", f.name, f.start_line, f.ccog, f.sloc))
-            .collect();
-
-        rows.push(PriorityHotspotRow {
-            path: file.path.clone(),
-            code_health: ch,
-            commits_90d,
-            max_ccog,
-            sloc: file.sloc,
-            tier,
-            top_offenders,
-        });
-    }
-
-    rows.sort_by(|a, b| {
-        let rank = |t: &str| match t {
-            "▲ Red" => 0,
-            "◆ Yellow" => 1,
-            _ => 2,
-        };
-        rank(&a.tier)
-            .cmp(&rank(&b.tier))
-            .then_with(|| {
-                a.code_health
-                    .partial_cmp(&b.code_health)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| b.max_ccog.cmp(&a.max_ccog))
-    });
+    let mut rows: Vec<PriorityHotspotRow> = analyses
+        .iter()
+        .filter_map(|file| build_hotspot_row(file, &commits_by_path))
+        .collect();
+    rows.sort_by(compare_hotspot_rows);
     rows.truncate(20);
     rows
 }
 
-fn collect_high_complexity_functions(analyses: &[FileAnalysis]) -> Vec<FunctionOffender> {
+fn collect_matching_functions(
+    analyses: &[FileAnalysis],
+    predicate: impl Fn(&FunctionMetric) -> bool,
+) -> Vec<FunctionOffender> {
     let mut out = Vec::new();
     for file in analyses {
         if file.is_test || !file.language.is_imperative() {
             continue;
         }
-        for f in &file.functions {
-            if f.ccog > 15 || f.mccabe > 10 {
-                out.push(FunctionOffender {
-                    path: file.path.clone(),
-                    name: f.name.clone(),
-                    start_line: f.start_line,
-                    end_line: f.end_line,
-                    ccog: f.ccog,
-                    mccabe: f.mccabe,
-                    sloc: f.sloc,
-                });
-            }
+        append_matching_file_functions(file, &predicate, &mut out);
+    }
+    out
+}
+
+fn append_matching_file_functions(
+    file: &FileAnalysis,
+    predicate: &impl Fn(&FunctionMetric) -> bool,
+    out: &mut Vec<FunctionOffender>,
+) {
+    for f in &file.functions {
+        if predicate(f) {
+            out.push(FunctionOffender {
+                path: file.path.clone(),
+                name: f.name.clone(),
+                start_line: f.start_line,
+                end_line: f.end_line,
+                ccog: f.ccog,
+                mccabe: f.mccabe,
+                sloc: f.sloc,
+            });
         }
     }
+}
+
+fn collect_high_complexity_functions(analyses: &[FileAnalysis]) -> Vec<FunctionOffender> {
+    let mut out = collect_matching_functions(analyses, |f| f.ccog > 15 || f.mccabe > 10);
     out.sort_by(|a, b| {
         b.ccog
             .cmp(&a.ccog)
@@ -278,25 +308,7 @@ fn collect_high_complexity_functions(analyses: &[FileAnalysis]) -> Vec<FunctionO
 }
 
 fn collect_oversized_functions(analyses: &[FileAnalysis]) -> Vec<FunctionOffender> {
-    let mut out = Vec::new();
-    for file in analyses {
-        if file.is_test || !file.language.is_imperative() {
-            continue;
-        }
-        for f in &file.functions {
-            if f.sloc > 50 {
-                out.push(FunctionOffender {
-                    path: file.path.clone(),
-                    name: f.name.clone(),
-                    start_line: f.start_line,
-                    end_line: f.end_line,
-                    ccog: f.ccog,
-                    mccabe: f.mccabe,
-                    sloc: f.sloc,
-                });
-            }
-        }
-    }
+    let mut out = collect_matching_functions(analyses, |f| f.sloc > 50);
     out.sort_by(|a, b| b.sloc.cmp(&a.sloc).then_with(|| b.ccog.cmp(&a.ccog)));
     out
 }
@@ -307,11 +319,39 @@ pub fn render_local_markdown(
     high_complexity: &[FunctionOffender],
     oversized: &[FunctionOffender],
 ) -> String {
-    let m = ctx.metrics;
-    let gate = ctx.handoff_gate;
-    let eng_days = (m.remediation_minutes as f64) / 480.0;
-
     let mut out = String::new();
+    render_header_section(&mut out, ctx);
+    render_handoff_gate_section(&mut out, ctx.handoff_gate);
+    render_scorecard_section(&mut out, ctx.metrics);
+    render_priority_hotspots_section(&mut out, priority_hotspots);
+    render_function_offenders_section(
+        &mut out,
+        "High-Complexity Functions (M1 CCog > 15 / M2 McCabe > 10)",
+        "| Location | Function | CCog | McCabe | SLOC |",
+        "high-complexity functions",
+        high_complexity,
+        |f| (f.ccog, f.mccabe, f.sloc),
+    );
+    render_function_offenders_section(
+        &mut out,
+        "Oversized Functions (M2 > 50 SLOC)",
+        "| Location | Function | SLOC | CCog | McCabe |",
+        "oversized functions",
+        oversized,
+        |f| (f.sloc, f.ccog, f.mccabe),
+    );
+    render_clones_section(&mut out, ctx.clone_pairs);
+    render_cycles_section(&mut out, ctx.architecture_cycles);
+    render_secrets_section(&mut out, ctx.secret_findings);
+    if let Some(r) = ctx.receipt {
+        let _ = writeln!(out, "\n{}", r.render_markdown());
+    }
+    out
+}
+
+fn render_header_section(out: &mut String, ctx: &ReportContext<'_>) {
+    let m = ctx.metrics;
+    let eng_days = (m.remediation_minutes as f64) / 480.0;
     let _ = writeln!(
         out,
         "# Local CodeHealth Audit — `{}` (`{}`)\n",
@@ -339,41 +379,54 @@ pub fn render_local_markdown(
         out,
         "- **Privacy Boundary:** Local-only report (`.codehealth/` is excluded via `.git/info/exclude`). Only flat metrics, org-scoped bare contributor slugs, and bounded prescriptive summaries (never raw source code, secrets, or commit hashes) leave this workstation on `codehealth publish`.\n"
     );
-
     if let Some(blocker) = ctx.agent_proof_blocker {
         let _ = writeln!(
             out,
             "> **LOCAL BLOCKER (`require_agent_proofs: true`):** {blocker}\n"
         );
     }
+}
 
-    // Handoff Readiness Gate
+fn render_handoff_gate_section(out: &mut String, gate: &HandoffGateResult) {
     let _ = writeln!(out, "## Handoff Readiness Gate\n");
     if gate.ready && !gate.overridden {
         let _ = writeln!(out, "● **All Handoff Readiness Gate checks pass.**\n");
-    } else {
-        let label = if gate.ready && gate.overridden {
-            "◆ **READY (OVERRIDDEN)**"
-        } else {
-            "▲ **BLOCKED**"
-        };
-        let _ = writeln!(out, "{label}");
-        if let Some(rat) = &gate.rationale {
-            let _ = writeln!(out, "- **Override Rationale:** {rat}");
-        }
-        let _ = writeln!(out, "\n| Check | Status | Detail |");
-        let _ = writeln!(out, "| :--- | :--- | :--- |");
-        for c in &gate.checks {
-            let badge = if c.passed { "● PASS" } else { "▲ FAIL" };
-            let _ = writeln!(out, "| {} | {} | {} |", c.label, badge, c.detail);
-        }
-        let _ = writeln!(out);
+        return;
     }
+    let label = if gate.ready && gate.overridden {
+        "◆ **READY (OVERRIDDEN)**"
+    } else {
+        "▲ **BLOCKED**"
+    };
+    let _ = writeln!(out, "{label}");
+    if let Some(rat) = &gate.rationale {
+        let _ = writeln!(out, "- **Override Rationale:** {rat}");
+    }
+    let _ = writeln!(out, "\n| Check | Status | Detail |");
+    let _ = writeln!(out, "| :--- | :--- | :--- |");
+    for c in &gate.checks {
+        let badge = if c.passed { "● PASS" } else { "▲ FAIL" };
+        let _ = writeln!(out, "| {} | {} | {} |", c.label, badge, c.detail);
+    }
+    let _ = writeln!(out);
+}
 
-    // Metric Scorecard (M1-M14 + Phase B VERIFY)
+fn fmt_opt_f64(val: Option<f64>, precision: usize, suffix: &str, fallback: &str) -> String {
+    val.map(|v| format!("`{v:.precision$}{suffix}`"))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn render_scorecard_section(out: &mut String, m: &CodeHealthMetrics) {
     let _ = writeln!(out, "## Metric Scorecard (M1-M14)\n");
     let _ = writeln!(out, "| Metric | Value | Target / Signal |");
     let _ = writeln!(out, "| :--- | ---: | :--- |");
+    render_scorecard_code_rows(out, m);
+    render_scorecard_arch_rows(out, m);
+    render_scorecard_hygiene_rows(out, m);
+    render_scorecard_verify_row(out, m);
+}
+
+fn render_scorecard_code_rows(out: &mut String, m: &CodeHealthMetrics) {
     let _ = writeln!(
         out,
         "| M1 Cognitive Complexity (>=15 / >=25) | `{:.2}%` / `{:.2}%` | < 10% / < 2% |",
@@ -399,6 +452,9 @@ pub fn render_local_markdown(
         "| M5 14-Day Short-Term Churn | `{:.2}%` | < 4% (Critical > 7%) |",
         m.short_term_churn_14d_pct
     );
+}
+
+fn render_scorecard_arch_rows(out: &mut String, m: &CodeHealthMetrics) {
     let _ = writeln!(
         out,
         "| M6 Red Hotspots (count / SLOC %) | `{}` / `{:.2}%` | 0 Red hotspots |",
@@ -422,17 +478,16 @@ pub fn render_local_markdown(
     let _ = writeln!(
         out,
         "| M10 Branch Coverage / Assertion Density | {} / `{:.2}` per 100 LOC | >= 80% / >= 5.0 |",
-        m.branch_coverage_pct
-            .map(|v| format!("`{v:.2}%`"))
-            .unwrap_or_else(|| "N/A".into()),
+        fmt_opt_f64(m.branch_coverage_pct, 2, "%", "N/A"),
         m.assertion_density_100loc
     );
+}
+
+fn render_scorecard_hygiene_rows(out: &mut String, m: &CodeHealthMetrics) {
     let _ = writeln!(
         out,
         "| M11 SAST High/KLOC / Secrets | {} / `{}` | 0.0 / 0 |",
-        m.sast_high_per_kloc
-            .map(|v| format!("`{v:.2}`"))
-            .unwrap_or_else(|| "N/A (not collected)".into()),
+        fmt_opt_f64(m.sast_high_per_kloc, 2, "", "N/A (not collected)"),
         m.secrets_count
     );
     let _ = writeln!(
@@ -440,16 +495,12 @@ pub fn render_local_markdown(
         "| M12 SATD/KLOC / Stubs / Agent Eval Cov | `{:.2}` / `{}` / {} | Low / 0 / >= 70% |",
         m.satd_per_kloc,
         m.agent_stub_count,
-        m.agent_eval_coverage_pct
-            .map(|v| format!("`{v:.1}%`"))
-            .unwrap_or_else(|| "N/A".into())
+        fmt_opt_f64(m.agent_eval_coverage_pct, 1, "%", "N/A")
     );
     let _ = writeln!(
         out,
         "| M13 Type Suppressions/KLOC / Silent Fails | {} / `{}` | Low / 0 |",
-        m.type_suppression_per_kloc
-            .map(|v| format!("`{v:.2}`"))
-            .unwrap_or_else(|| "N/A".into()),
+        fmt_opt_f64(m.type_suppression_per_kloc, 2, "", "N/A"),
         m.silent_failure_count
     );
     let _ = writeln!(
@@ -460,147 +511,142 @@ pub fn render_local_markdown(
         m.test_cochange_pct,
         m.top1_author_share_90d_pct
     );
-    if m.agent_claims_proven_count.is_some()
-        || m.agent_claims_violated_count.is_some()
-        || m.agent_tcb_violation_count.is_some()
+}
+
+fn render_scorecard_verify_row(out: &mut String, m: &CodeHealthMetrics) {
+    if m.agent_claims_proven_count.is_none()
+        && m.agent_claims_violated_count.is_none()
+        && m.agent_tcb_violation_count.is_none()
     {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "| VERIFY Agent Claims (Proven / Violated) / TCB / Guard Mutants | `{}` / `{}` / `{}` / {} | 0 violations / 100% mutants rejected |",
+        m.agent_claims_proven_count.unwrap_or(0),
+        m.agent_claims_violated_count.unwrap_or(0),
+        m.agent_tcb_violation_count.unwrap_or(0),
+        fmt_opt_f64(m.agent_guard_mutation_score_pct, 1, "%", "N/A")
+    );
+}
+
+fn render_priority_hotspots_section(out: &mut String, priority_hotspots: &[PriorityHotspotRow]) {
+    if priority_hotspots.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n## Priority Hotspots (Refactor First)\n");
+    let _ = writeln!(
+        out,
+        "| File | CodeHealth | 90d Revisions | Max CCog | SLOC | Tier | Top Offenders |"
+    );
+    let _ = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | :--- | :--- |");
+    for h in priority_hotspots {
+        let offenders = if h.top_offenders.is_empty() {
+            "-".to_string()
+        } else {
+            h.top_offenders.join(", ")
+        };
         let _ = writeln!(
             out,
-            "| VERIFY Agent Claims (Proven / Violated) / TCB / Guard Mutants | `{}` / `{}` / `{}` / {} | 0 violations / 100% mutants rejected |",
-            m.agent_claims_proven_count.unwrap_or(0),
-            m.agent_claims_violated_count.unwrap_or(0),
-            m.agent_tcb_violation_count.unwrap_or(0),
-            m.agent_guard_mutation_score_pct
-                .map(|v| format!("`{v:.1}%`"))
-                .unwrap_or_else(|| "N/A".into())
+            "| `{}` | `{:.2}` | `{}` | `{}` | `{}` | {} | {} |",
+            h.path, h.code_health, h.commits_90d, h.max_ccog, h.sloc, h.tier, offenders
         );
     }
+}
 
-    // Priority Hotspots
-    if !priority_hotspots.is_empty() {
-        let _ = writeln!(out, "\n## Priority Hotspots (Refactor First)\n");
+fn render_function_offenders_section(
+    out: &mut String,
+    heading: &str,
+    columns: &str,
+    kind_label: &str,
+    items: &[FunctionOffender],
+    metrics_order: fn(&FunctionOffender) -> (usize, usize, usize),
+) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n## {heading}\n");
+    let _ = writeln!(out, "{columns}");
+    let _ = writeln!(out, "| :--- | :--- | ---: | ---: | ---: |");
+    for f in items.iter().take(40) {
+        let (c1, c2, c3) = metrics_order(f);
         let _ = writeln!(
             out,
-            "| File | CodeHealth | 90d Revisions | Max CCog | SLOC | Tier | Top Offenders |"
+            "| `{}:{}-{}` | `{}` | `{}` | `{}` | `{}` |",
+            f.path, f.start_line, f.end_line, f.name, c1, c2, c3
         );
-        let _ = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | :--- | :--- |");
-        for h in priority_hotspots {
-            let offenders = if h.top_offenders.is_empty() {
-                "-".to_string()
-            } else {
-                h.top_offenders.join(", ")
-            };
-            let _ = writeln!(
-                out,
-                "| `{}` | `{:.2}` | `{}` | `{}` | `{}` | {} | {} |",
-                h.path, h.code_health, h.commits_90d, h.max_ccog, h.sloc, h.tier, offenders
-            );
-        }
     }
-
-    // High-Complexity Functions
-    if !high_complexity.is_empty() {
+    if items.len() > 40 {
         let _ = writeln!(
             out,
-            "\n## High-Complexity Functions (M1 CCog > 15 / M2 McCabe > 10)\n"
+            "\n*Showing top 40 of {} {kind_label} (see `.codehealth/local-audit.json` for full list).*",
+            items.len()
         );
-        let _ = writeln!(out, "| Location | Function | CCog | McCabe | SLOC |");
-        let _ = writeln!(out, "| :--- | :--- | ---: | ---: | ---: |");
-        for f in high_complexity.iter().take(40) {
-            let _ = writeln!(
-                out,
-                "| `{}:{}-{}` | `{}` | `{}` | `{}` | `{}` |",
-                f.path, f.start_line, f.end_line, f.name, f.ccog, f.mccabe, f.sloc
-            );
-        }
-        if high_complexity.len() > 40 {
-            let _ = writeln!(
-                out,
-                "\n*Showing top 40 of {} high-complexity functions (see `.codehealth/local-audit.json` for full list).*",
-                high_complexity.len()
-            );
-        }
     }
+}
 
-    // Oversized Functions
-    if !oversized.is_empty() {
-        let _ = writeln!(out, "\n## Oversized Functions (M2 > 50 SLOC)\n");
-        let _ = writeln!(out, "| Location | Function | SLOC | CCog | McCabe |");
-        let _ = writeln!(out, "| :--- | :--- | ---: | ---: | ---: |");
-        for f in oversized.iter().take(40) {
-            let _ = writeln!(
-                out,
-                "| `{}:{}-{}` | `{}` | `{}` | `{}` | `{}` |",
-                f.path, f.start_line, f.end_line, f.name, f.sloc, f.ccog, f.mccabe
-            );
-        }
-        if oversized.len() > 40 {
-            let _ = writeln!(
-                out,
-                "\n*Showing top 40 of {} oversized functions (see `.codehealth/local-audit.json` for full list).*",
-                oversized.len()
-            );
-        }
+fn render_clones_section(out: &mut String, clone_pairs: &[ClonePair]) {
+    if clone_pairs.is_empty() {
+        return;
     }
-
-    // Duplicated Code Blocks (M3)
-    if !ctx.clone_pairs.is_empty() {
-        let _ = writeln!(out, "\n## Duplicated Code Blocks (M3)\n");
-        for pair in ctx.clone_pairs.iter().take(25) {
-            let _ = writeln!(
-                out,
-                "- **Type-1/2** (~{} SLOC): `{}:{}-{}` <-> `{}:{}-{}`",
-                pair.sloc,
-                pair.file_a,
-                pair.start_a,
-                pair.end_a,
-                pair.file_b,
-                pair.start_b,
-                pair.end_b
-            );
-        }
-        if ctx.clone_pairs.len() > 25 {
-            let _ = writeln!(
-                out,
-                "\n*Showing top 25 of {} duplicated block pairs.*",
-                ctx.clone_pairs.len()
-            );
-        }
-    }
-
-    // Architecture Cycles (M7)
-    if !ctx.architecture_cycles.is_empty() {
+    let _ = writeln!(out, "\n## Duplicated Code Blocks (M3)\n");
+    for pair in clone_pairs.iter().take(25) {
         let _ = writeln!(
             out,
-            "\n## Architecture Cycles (M7: {} Cyclic SCCs)\n",
-            ctx.architecture_cycles.len()
+            "- **Type-1/2** (~{} SLOC): `{}:{}-{}` <-> `{}:{}-{}`",
+            pair.sloc,
+            pair.file_a,
+            pair.start_a,
+            pair.end_a,
+            pair.file_b,
+            pair.start_b,
+            pair.end_b
         );
-        for (idx, cycle) in ctx.architecture_cycles.iter().enumerate() {
-            let joined = cycle
-                .iter()
-                .map(|p| format!("`{p}`"))
-                .collect::<Vec<_>>()
-                .join(" <-> ");
-            let _ = writeln!(out, "- **Cycle {} ({} files):** {}", idx + 1, cycle.len(), joined);
-        }
     }
-
-    // Hardcoded Secret Findings (M11)
-    if !ctx.secret_findings.is_empty() {
+    if clone_pairs.len() > 25 {
         let _ = writeln!(
             out,
-            "\n## Hardcoded Secret Findings ({})\n",
-            ctx.secret_findings.len()
+            "\n*Showing top 25 of {} duplicated block pairs.*",
+            clone_pairs.len()
         );
-        for s in ctx.secret_findings {
-            let _ = writeln!(out, "- `{}:{}` (`{}`)", s.path, s.line, s.rule);
-        }
     }
+}
 
-    // Agent Control-Flow Verification & TCB Audit (untruncated)
-    if let Some(r) = ctx.receipt {
-        let _ = writeln!(out, "\n{}", r.render_markdown());
+fn render_cycles_section(out: &mut String, cycles: &[Vec<String>]) {
+    if cycles.is_empty() {
+        return;
     }
+    let _ = writeln!(
+        out,
+        "\n## Architecture Cycles (M7: {} Cyclic SCCs)\n",
+        cycles.len()
+    );
+    for (idx, cycle) in cycles.iter().enumerate() {
+        let joined = cycle
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(" <-> ");
+        let _ = writeln!(
+            out,
+            "- **Cycle {} ({} files):** {}",
+            idx + 1,
+            cycle.len(),
+            joined
+        );
+    }
+}
 
-    out
+fn render_secrets_section(out: &mut String, findings: &[SecretFinding]) {
+    if findings.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\n## Hardcoded Secret Findings ({})\n",
+        findings.len()
+    );
+    for s in findings {
+        let _ = writeln!(out, "- `{}:{}` (`{}`)", s.path, s.line, s.rule);
+    }
 }

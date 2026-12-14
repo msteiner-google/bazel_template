@@ -192,6 +192,12 @@ impl InvariantSpec {
     }
 
     pub fn validate(&self) -> Result<(), SpecError> {
+        self.validate_header()?;
+        self.validate_boundaries()?;
+        self.validate_control_flow()
+    }
+
+    fn validate_header(&self) -> Result<(), SpecError> {
         if self.schema_version != "1.0" {
             return Err(SpecError::Validation(format!(
                 "unsupported schema_version '{}' (expected '1.0')",
@@ -209,13 +215,23 @@ impl InvariantSpec {
                 self.framework
             )));
         }
-        for b in &self.boundaries {
-            if b.name.trim().is_empty() || b.protected_paths.is_empty() {
-                return Err(SpecError::Validation(
-                    "boundary rule requires non-empty name and protected_paths".to_string(),
-                ));
-            }
+        Ok(())
+    }
+
+    fn validate_boundaries(&self) -> Result<(), SpecError> {
+        let has_invalid = self
+            .boundaries
+            .iter()
+            .any(|b| b.name.trim().is_empty() || b.protected_paths.is_empty());
+        if has_invalid {
+            return Err(SpecError::Validation(
+                "boundary rule requires non-empty name and protected_paths".to_string(),
+            ));
         }
+        Ok(())
+    }
+
+    fn validate_control_flow(&self) -> Result<(), SpecError> {
         for l in &self.control_flow.loops {
             if l.max_iterations == 0 {
                 return Err(SpecError::Validation(format!(

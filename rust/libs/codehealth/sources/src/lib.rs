@@ -71,6 +71,25 @@ fn default_dataset_prefix() -> String {
     "codehealth".to_string()
 }
 
+fn unsupported_sql_driver(driver: &SqlDriver) -> SourceError {
+    let feat = match driver {
+        SqlDriver::Postgres => "source-postgres",
+        SqlDriver::Sqlite => "source-sqlite",
+    };
+    SourceError::Query(QueryError::UnsupportedSourceFeature(feat))
+}
+
+fn wrap_with_cache(
+    raw: Arc<dyn DashboardDataSource>,
+    cache_ttl_seconds: u64,
+) -> Arc<dyn DashboardDataSource> {
+    if cache_ttl_seconds > 0 {
+        Arc::new(CachedDashboardSource::new(raw, cache_ttl_seconds))
+    } else {
+        raw
+    }
+}
+
 pub fn build_dashboard_source(
     config: &CodeHealthSourceConfig,
     cache_ttl_seconds: u64,
@@ -96,19 +115,10 @@ pub fn build_dashboard_source(
             bearer_token_env.clone(),
         )?),
         CodeHealthSourceConfig::Db { driver, dsn_env: _ } => {
-            let feat = match driver {
-                SqlDriver::Postgres => "source-postgres",
-                SqlDriver::Sqlite => "source-sqlite",
-            };
-            return Err(SourceError::Query(QueryError::UnsupportedSourceFeature(feat)));
+            return Err(unsupported_sql_driver(driver));
         }
     };
-
-    if cache_ttl_seconds > 0 {
-        Ok(Arc::new(CachedDashboardSource::new(raw, cache_ttl_seconds)))
-    } else {
-        Ok(raw)
-    }
+    Ok(wrap_with_cache(raw, cache_ttl_seconds))
 }
 
 #[cfg(test)]

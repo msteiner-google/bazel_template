@@ -80,42 +80,58 @@ impl JsonlReader {
     fn read_impl<T: DeserializeOwned>(&self, lenient: bool) -> Result<Vec<T>, QueryError> {
         let files = self.discover_files()?;
         let mut items = Vec::new();
-
         for file_path in files {
-            let file = File::open(&file_path)?;
-            let reader = BufReader::new(file);
-
-            for (idx, line_result) in reader.lines().enumerate() {
-                let line_no = idx + 1;
-                let line = line_result?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                match serde_json::from_str::<T>(trimmed) {
-                    Ok(item) => items.push(item),
-                    Err(err) if lenient => {
-                        tracing::warn!(
-                            path = %file_path.display(),
-                            line = line_no,
-                            error = %err,
-                            "skipping malformed JSONL line"
-                        );
-                    }
-                    Err(err) => {
-                        return Err(QueryError::Decode(format!(
-                            "{}:{}: {}",
-                            file_path.display(),
-                            line_no,
-                            err
-                        )));
-                    }
-                }
-            }
+            read_jsonl_file(&file_path, lenient, &mut items)?;
         }
-
         Ok(items)
+    }
+}
+
+fn read_jsonl_file<T: DeserializeOwned>(
+    file_path: &Path,
+    lenient: bool,
+    items: &mut Vec<T>,
+) -> Result<(), QueryError> {
+    let file = File::open(file_path)?;
+    let reader = BufReader::new(file);
+
+    for (idx, line_result) in reader.lines().enumerate() {
+        let line = line_result?;
+        if let Some(item) = parse_jsonl_line(file_path, idx + 1, &line, lenient)? {
+            items.push(item);
+        }
+    }
+    Ok(())
+}
+
+fn parse_jsonl_line<T: DeserializeOwned>(
+    file_path: &Path,
+    line_no: usize,
+    line: &str,
+    lenient: bool,
+) -> Result<Option<T>, QueryError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    match serde_json::from_str::<T>(trimmed) {
+        Ok(item) => Ok(Some(item)),
+        Err(err) if lenient => {
+            tracing::warn!(
+                path = %file_path.display(),
+                line = line_no,
+                error = %err,
+                "skipping malformed JSONL line"
+            );
+            Ok(None)
+        }
+        Err(err) => Err(QueryError::Decode(format!(
+            "{}:{}: {}",
+            file_path.display(),
+            line_no,
+            err
+        ))),
     }
 }
 

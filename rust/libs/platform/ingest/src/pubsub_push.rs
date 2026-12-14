@@ -53,100 +53,103 @@ pub fn pubsub_push_router(
         .with_state(state)
 }
 
-fn detect_pubsub_format(attributes: &BTreeMap<String, String>) -> PayloadFormat {
-    for (key, value) in attributes {
-        let key_lower = key.to_ascii_lowercase();
-        let val_lower = value.trim().to_ascii_lowercase();
-        if key_lower == "googclient_schemaencoding" && val_lower == "binary" {
-            return PayloadFormat::ProtoBinary;
-        }
-        if (key_lower == "content_type" || key_lower == "content-type")
-            && (val_lower.contains("protobuf") || val_lower == "binary")
-        {
-            return PayloadFormat::ProtoBinary;
-        }
+fn is_proto_binary_attribute(key: &str, value: &str) -> bool {
+    let key_lower = key.to_ascii_lowercase();
+    let val_lower = value.trim().to_ascii_lowercase();
+    if key_lower == "googclient_schemaencoding" {
+        return val_lower == "binary";
     }
-    PayloadFormat::Auto
+    let is_content_type = key_lower == "content_type" || key_lower == "content-type";
+    is_content_type && (val_lower.contains("protobuf") || val_lower == "binary")
 }
 
-async fn handle_pubsub_push(
-    State(state): State<PubsubPushState>,
-    headers: HeaderMap,
-    body: Body,
-) -> StatusCode {
-    if let Some(content_length) = headers
+fn detect_pubsub_format(attributes: &BTreeMap<String, String>) -> PayloadFormat {
+    if attributes
+        .iter()
+        .any(|(k, v)| is_proto_binary_attribute(k, v))
+    {
+        PayloadFormat::ProtoBinary
+    } else {
+        PayloadFormat::Auto
+    }
+}
+
+fn check_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<(), StatusCode> {
+    let content_length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-    {
-        if content_length > state.max_bytes {
-            tracing::warn!(
-                source_kind = SOURCE_KIND,
-                content_length,
-                max_bytes = state.max_bytes,
-                "rejecting oversized pubsub push request via Content-Length"
-            );
-            return StatusCode::BAD_REQUEST;
-        }
+        .and_then(|s| s.trim().parse::<usize>().ok());
+
+    if let Some(content_length) = content_length.filter(|&len| len > max_bytes) {
+        tracing::warn!(
+            source_kind = SOURCE_KIND,
+            content_length,
+            max_bytes,
+            "rejecting oversized pubsub push request via Content-Length"
+        );
+        return Err(StatusCode::BAD_REQUEST);
     }
+    Ok(())
+}
 
-    let raw_bytes = match to_bytes(body, state.max_bytes).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(
-                source_kind = SOURCE_KIND,
-                error = %err,
-                max_bytes = state.max_bytes,
-                "failed to read pubsub push body within max_bytes"
-            );
-            return StatusCode::BAD_REQUEST;
-        }
-    };
+async fn read_push_body(body: Body, max_bytes: usize) -> Result<Vec<u8>, StatusCode> {
+    let raw_bytes = to_bytes(body, max_bytes).await.map_err(|err| {
+        tracing::warn!(
+            source_kind = SOURCE_KIND,
+            error = %err,
+            max_bytes,
+            "failed to read pubsub push body within max_bytes"
+        );
+        StatusCode::BAD_REQUEST
+    })?;
 
-    if raw_bytes.len() > state.max_bytes {
+    if raw_bytes.len() > max_bytes {
         tracing::warn!(
             source_kind = SOURCE_KIND,
             size = raw_bytes.len(),
-            max_bytes = state.max_bytes,
+            max_bytes,
             "rejecting oversized pubsub push raw body"
         );
-        return StatusCode::BAD_REQUEST;
+        return Err(StatusCode::BAD_REQUEST);
     }
+    Ok(raw_bytes.to_vec())
+}
 
-    let push_envelope: PubsubPushEnvelope = match serde_json::from_slice(&raw_bytes) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            tracing::warn!(
-                source_kind = SOURCE_KIND,
-                error = %err,
-                "invalid pubsub push JSON envelope"
-            );
-            return StatusCode::BAD_REQUEST;
-        }
-    };
+fn decode_push_envelope(raw_bytes: &[u8], max_bytes: usize) -> Result<RawEnvelope, StatusCode> {
+    let push_envelope: PubsubPushEnvelope = serde_json::from_slice(raw_bytes).map_err(|err| {
+        tracing::warn!(
+            source_kind = SOURCE_KIND,
+            error = %err,
+            "invalid pubsub push JSON envelope"
+        );
+        StatusCode::BAD_REQUEST
+    })?;
 
-    let decoded = match STANDARD.decode(push_envelope.message.data.trim()) {
-        Ok(bytes) => bytes,
-        Err(err) => {
+    let decoded = STANDARD
+        .decode(push_envelope.message.data.trim())
+        .map_err(|err| {
             tracing::warn!(
                 source_kind = SOURCE_KIND,
                 error = %err,
                 "invalid base64 in pubsub push message.data"
             );
-            return StatusCode::BAD_REQUEST;
-        }
-    };
+            StatusCode::BAD_REQUEST
+        })?;
 
-    if decoded.len() > state.max_bytes {
+    if decoded.len() > max_bytes {
         tracing::warn!(
             source_kind = SOURCE_KIND,
             size = decoded.len(),
-            max_bytes = state.max_bytes,
+            max_bytes,
             "rejecting oversized decoded pubsub push payload"
         );
-        return StatusCode::BAD_REQUEST;
+        return Err(StatusCode::BAD_REQUEST);
     }
 
+    Ok(build_raw_envelope(push_envelope, decoded))
+}
+
+fn build_raw_envelope(push_envelope: PubsubPushEnvelope, decoded: Vec<u8>) -> RawEnvelope {
     let mut attributes = push_envelope.message.attributes.unwrap_or_default();
     let content_type = detect_pubsub_format(&attributes);
 
@@ -163,39 +166,61 @@ async fn handle_pubsub_push(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| sha256_hex(&decoded));
 
-    let envelope = RawEnvelope {
-        message_id: message_id.clone(),
+    RawEnvelope {
+        message_id,
         source_kind: SOURCE_KIND,
         content_type,
         bytes: decoded,
         headers: attributes,
-    };
-
-    match state.handler.handle(envelope).await {
-        Ok(()) => StatusCode::NO_CONTENT,
-        Err(
-            err @ (IngestError::PayloadTooLarge
-            | IngestError::InvalidEncoding(_)
-            | IngestError::ValidationFailed(_)),
-        ) => {
-            tracing::warn!(
-                source_kind = SOURCE_KIND,
-                message_id = %message_id,
-                error = %err,
-                "permanent ingest error on pubsub push"
-            );
-            StatusCode::BAD_REQUEST
-        }
-        Err(IngestError::TransientFailure(err)) => {
-            tracing::warn!(
-                source_kind = SOURCE_KIND,
-                message_id = %message_id,
-                error = %err,
-                "transient ingest error on pubsub push"
-            );
-            StatusCode::SERVICE_UNAVAILABLE
-        }
     }
+}
+
+fn map_pubsub_handler_error(message_id: &str, err: IngestError) -> StatusCode {
+    if let IngestError::TransientFailure(ref inner) = err {
+        tracing::warn!(
+            source_kind = SOURCE_KIND,
+            message_id = %message_id,
+            error = %inner,
+            "transient ingest error on pubsub push"
+        );
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+
+    tracing::warn!(
+        source_kind = SOURCE_KIND,
+        message_id = %message_id,
+        error = %err,
+        "permanent ingest error on pubsub push"
+    );
+    StatusCode::BAD_REQUEST
+}
+
+async fn process_pubsub_push(
+    state: &PubsubPushState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<StatusCode, StatusCode> {
+    check_content_length(headers, state.max_bytes)?;
+    let raw_bytes = read_push_body(body, state.max_bytes).await?;
+    let envelope = decode_push_envelope(&raw_bytes, state.max_bytes)?;
+    let message_id = envelope.message_id.clone();
+
+    state
+        .handler
+        .handle(envelope)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|err| map_pubsub_handler_error(&message_id, err))
+}
+
+async fn handle_pubsub_push(
+    State(state): State<PubsubPushState>,
+    headers: HeaderMap,
+    body: Body,
+) -> StatusCode {
+    process_pubsub_push(&state, &headers, body)
+        .await
+        .unwrap_or_else(std::convert::identity)
 }
 
 #[cfg(test)]

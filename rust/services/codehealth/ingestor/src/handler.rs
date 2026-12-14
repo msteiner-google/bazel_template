@@ -1,15 +1,23 @@
 use async_trait::async_trait;
 use codehealth_schema::{
-    SchemaError, from_proto_bytes, from_strict_json, to_bigquery_row_now, to_outbound_record,
+    CodeHealthMetrics, SchemaError, from_proto_bytes, from_strict_json, to_bigquery_row_now,
+    to_outbound_record,
 };
 use platform_ingest::{EnvelopeHandler, IngestError, PayloadFormat, RawEnvelope};
-use platform_sinks::{RecordSink, SinkError};
+use platform_sinks::{OutboundRecord, RecordSink, SinkError};
 use std::sync::Arc;
 use std::time::Instant;
 
 pub struct CodeHealthEnvelopeHandler {
     sink: Arc<dyn RecordSink>,
     max_payload_bytes: usize,
+}
+
+struct EnvelopeMeta<'a> {
+    message_id: &'a str,
+    source_kind: &'static str,
+    sink_kind: &'static str,
+    start: Instant,
 }
 
 impl CodeHealthEnvelopeHandler {
@@ -24,110 +32,110 @@ impl CodeHealthEnvelopeHandler {
 #[async_trait]
 impl EnvelopeHandler for CodeHealthEnvelopeHandler {
     async fn handle(&self, envelope: RawEnvelope) -> Result<(), IngestError> {
-        let start = Instant::now();
-        let message_id = envelope.message_id.clone();
-        let source_kind = envelope.source_kind;
-        let sink_kind = self.sink.kind();
+        let meta = EnvelopeMeta {
+            message_id: &envelope.message_id,
+            source_kind: envelope.source_kind,
+            sink_kind: self.sink.kind(),
+            start: Instant::now(),
+        };
 
         if envelope.bytes.len() > self.max_payload_bytes {
-            tracing::warn!(
-                message_id = %message_id,
-                source_kind = source_kind,
-                sink_kind = sink_kind,
-                status = "payload_too_large",
-                latency_ms = start.elapsed().as_millis() as u64,
-                "rejected oversized ingest envelope"
-            );
+            log_oversized(&meta);
             return Err(IngestError::PayloadTooLarge);
         }
 
-        let decode_result = match envelope.content_type {
-            PayloadFormat::Json => from_strict_json(&envelope.bytes),
-            PayloadFormat::ProtoBinary => from_proto_bytes(&envelope.bytes),
-            PayloadFormat::Auto => {
-                let first = envelope
-                    .bytes
-                    .iter()
-                    .copied()
-                    .find(|b| !b.is_ascii_whitespace());
-                if first == Some(b'{') {
-                    from_strict_json(&envelope.bytes)
-                } else {
-                    from_proto_bytes(&envelope.bytes)
-                }
-            }
-        };
+        let metrics = decode_envelope(&envelope.bytes, envelope.content_type)
+            .map_err(|e| log_decode_error(&meta, e))?;
+        let record = build_record(&metrics, meta.message_id, meta.sink_kind)?;
 
-        let metrics = match decode_result {
-            Ok(m) => m,
-            Err(e) => {
-                let err = map_schema_err(e);
-                tracing::warn!(
-                    message_id = %message_id,
-                    source_kind = source_kind,
-                    sink_kind = sink_kind,
-                    status = "rejected",
-                    latency_ms = start.elapsed().as_millis() as u64,
-                    error = %err,
-                    "failed to decode/validate CodeHealthMetrics"
-                );
-                return Err(err);
-            }
-        };
+        self.sink
+            .publish(&record)
+            .await
+            .map_err(|err| log_sink_failure(&meta, &metrics.project_id, &metrics.repo_slot, err))?;
 
-        let project_id = metrics.project_id.clone();
-        let repo_slot = metrics.repo_slot.clone();
-
-        let mut record = to_outbound_record(&metrics, &message_id).map_err(map_schema_err)?;
-        if sink_kind == "bigquery" {
-            let bq_row = to_bigquery_row_now(&metrics).map_err(map_schema_err)?;
-            record.json = Some(bq_row);
-        }
-
-        match self.sink.publish(&record).await {
-            Ok(_) => {
-                tracing::info!(
-                    message_id = %message_id,
-                    source_kind = source_kind,
-                    sink_kind = sink_kind,
-                    project_id = %project_id,
-                    repo_slot = %repo_slot,
-                    status = "ok",
-                    latency_ms = start.elapsed().as_millis() as u64,
-                    "ingested CodeHealthMetrics snapshot"
-                );
-                Ok(())
-            }
-            Err(SinkError::Transient(msg)) | Err(SinkError::Http(msg)) => {
-                tracing::error!(
-                    message_id = %message_id,
-                    source_kind = source_kind,
-                    sink_kind = sink_kind,
-                    project_id = %project_id,
-                    repo_slot = %repo_slot,
-                    status = "transient_error",
-                    latency_ms = start.elapsed().as_millis() as u64,
-                    error = %msg,
-                    "transient sink failure"
-                );
-                Err(IngestError::TransientFailure(msg))
-            }
-            Err(other) => {
-                tracing::error!(
-                    message_id = %message_id,
-                    source_kind = source_kind,
-                    sink_kind = sink_kind,
-                    project_id = %project_id,
-                    repo_slot = %repo_slot,
-                    status = "sink_error",
-                    latency_ms = start.elapsed().as_millis() as u64,
-                    error = %other,
-                    "sink failure"
-                );
-                Err(IngestError::TransientFailure(other.to_string()))
-            }
-        }
+        tracing::info!(
+            message_id = %meta.message_id,
+            source_kind = meta.source_kind,
+            sink_kind = meta.sink_kind,
+            project_id = %metrics.project_id,
+            repo_slot = %metrics.repo_slot,
+            status = "ok",
+            latency_ms = meta.start.elapsed().as_millis() as u64,
+            "ingested CodeHealthMetrics snapshot"
+        );
+        Ok(())
     }
+}
+
+fn decode_auto(bytes: &[u8]) -> Result<CodeHealthMetrics, SchemaError> {
+    let first = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if first == Some(b'{') {
+        from_strict_json(bytes)
+    } else {
+        from_proto_bytes(bytes)
+    }
+}
+
+fn decode_envelope(
+    bytes: &[u8],
+    content_type: PayloadFormat,
+) -> Result<CodeHealthMetrics, SchemaError> {
+    match content_type {
+        PayloadFormat::Json => from_strict_json(bytes),
+        PayloadFormat::ProtoBinary => from_proto_bytes(bytes),
+        PayloadFormat::Auto => decode_auto(bytes),
+    }
+}
+
+fn build_record(
+    metrics: &CodeHealthMetrics,
+    message_id: &str,
+    sink_kind: &str,
+) -> Result<OutboundRecord, IngestError> {
+    let mut record = to_outbound_record(metrics, message_id).map_err(map_schema_err)?;
+    if sink_kind == "bigquery" {
+        record.json = Some(to_bigquery_row_now(metrics).map_err(map_schema_err)?);
+    }
+    Ok(record)
+}
+
+fn log_oversized(meta: &EnvelopeMeta<'_>) {
+    let latency_ms = meta.start.elapsed().as_millis() as u64;
+    tracing::warn!(
+        message_id = %meta.message_id, source_kind = meta.source_kind, sink_kind = meta.sink_kind,
+        status = "payload_too_large", latency_ms, "rejected oversized ingest envelope"
+    );
+}
+
+fn log_decode_error(meta: &EnvelopeMeta<'_>, e: SchemaError) -> IngestError {
+    let err = map_schema_err(e);
+    let latency_ms = meta.start.elapsed().as_millis() as u64;
+    tracing::warn!(
+        message_id = %meta.message_id, source_kind = meta.source_kind, sink_kind = meta.sink_kind,
+        status = "rejected", latency_ms, error = %err, "failed to decode/validate CodeHealthMetrics"
+    );
+    err
+}
+
+fn log_sink_failure(
+    meta: &EnvelopeMeta<'_>,
+    project_id: &str,
+    repo_slot: &str,
+    err: SinkError,
+) -> IngestError {
+    let (status, msg, label) = match err {
+        SinkError::Transient(m) | SinkError::Http(m) => {
+            ("transient_error", m, "transient sink failure")
+        }
+        other => ("sink_error", other.to_string(), "sink failure"),
+    };
+    let latency_ms = meta.start.elapsed().as_millis() as u64;
+    tracing::error!(
+        message_id = %meta.message_id, source_kind = meta.source_kind, sink_kind = meta.sink_kind,
+        project_id = %project_id, repo_slot = %repo_slot,
+        status = status, latency_ms, error = %msg, "{label}"
+    );
+    IngestError::TransientFailure(msg)
 }
 
 fn map_schema_err(e: SchemaError) -> IngestError {

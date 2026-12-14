@@ -1,8 +1,25 @@
-use crate::petri_ir::{PetriNetIr, RouterNode, Transition, sanitize_ident};
+use super::{
+    DEFAULT_SKIP_DIRS, FALLBACK_ROUTE_NAMES, collect_repo_files, contains_any, simple_transition,
+};
+use crate::petri_ir::{PetriNetIr, RouterNode, sanitize_ident};
 use crate::spec::InvariantSpec;
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::path::Path;
-use walkdir::WalkDir;
+
+const ADK_EXTENSIONS: &[&str] = &["py", "ts", "tsx", "js", "go", "java"];
+
+const ADK_WORKFLOW_MARKERS: &[&str] = &[
+    "SequentialAgent",
+    "ParallelAgent",
+    "LoopAgent",
+    "LlmAgent",
+    "sequentialagent.New",
+    "parallelagent.New",
+    "loopagent.New",
+];
+
+const IGNORED_SUB_AGENT_IDENTS: &[&str] = &["agent", "Agent", "List", "of"];
 
 /// Extracts a `PetriNetIr` from ADK Python, Go, TypeScript, or Java repositories via `tree-sitter`
 /// + AST workflow composition (`SequentialAgent`, `ParallelAgent`, `LoopAgent`, `LlmAgent`).
@@ -11,57 +28,24 @@ pub fn extract_adk_ast_repo(
     framework: &str,
     spec: &InvariantSpec,
 ) -> Option<PetriNetIr> {
-    let mut files = Vec::new();
-    for entry in WalkDir::new(repo_root)
+    let files = collect_repo_files(repo_root, DEFAULT_SKIP_DIRS, ADK_EXTENSIONS, true);
+    files
         .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                ".git" | "node_modules" | "target" | ".venv" | "__pycache__" | "dist" | ".codehealth"
-            )
-        })
-        .flatten()
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(repo_root) else {
-            continue;
-        };
-        let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        if rel_posix.contains("mutants/") || rel_posix.starts_with("tests/") {
-            continue;
-        }
-        if matches!(
-            entry.path().extension().and_then(|e| e.to_str()),
-            Some("py" | "ts" | "tsx" | "js" | "go" | "java")
-        ) {
-            files.push((rel_posix, entry.path().to_path_buf()));
-        }
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+        .find_map(|(rel, path)| extract_adk_file(&rel, &path, framework, spec))
+}
 
-    for (rel, path) in files {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            if is_adk_workflow_source(&content) {
-                if let Some(ir) = extract_adk_source(&rel, &content, framework, spec) {
-                    return Some(ir);
-                }
-            }
-        }
-    }
-    None
+fn extract_adk_file(
+    rel: &str,
+    path: &Path,
+    framework: &str,
+    spec: &InvariantSpec,
+) -> Option<PetriNetIr> {
+    let content = std::fs::read_to_string(path).ok()?;
+    extract_adk_source(rel, &content, framework, spec)
 }
 
 fn is_adk_workflow_source(src: &str) -> bool {
-    src.contains("SequentialAgent")
-        || src.contains("ParallelAgent")
-        || src.contains("LoopAgent")
-        || src.contains("LlmAgent")
-        || src.contains("sequentialagent.New")
-        || src.contains("parallelagent.New")
-        || src.contains("loopagent.New")
+    contains_any(src, ADK_WORKFLOW_MARKERS)
 }
 
 pub fn extract_adk_source(
@@ -73,26 +57,67 @@ pub fn extract_adk_source(
     if !is_adk_workflow_source(source) {
         return None;
     }
-
-    // Parse with language-appropriate tree-sitter grammar to validate syntax
-    let mut parser = tree_sitter::Parser::new();
-    let lang = match framework {
-        "adk_go" => tree_sitter_go::LANGUAGE.into(),
-        "adk_java" => tree_sitter_java::LANGUAGE.into(),
-        "adk_ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        _ => tree_sitter_python::LANGUAGE.into(),
-    };
-    let _ = parser.set_language(&lang);
-    let _tree = parser.parse(source, None);
+    validate_adk_syntax(source, framework);
 
     let mut ir = PetriNetIr::new(source_name, framework);
     ir.executable_runtime = false;
     ir.add_place("START", 1);
     ir.add_terminal_place("END");
 
-    // Default-deny on ADK mode='task' unmodeled autonomous agents
-    if (source.contains("mode='task'") || source.contains("mode=\"task\""))
-        && spec.control_flow.defaults.forbid_silent_approximation
+    check_task_mode_violation(source_name, source, spec, &mut ir);
+
+    let ordered_steps = resolve_ordered_steps(source);
+    let var_tools = extract_var_tools(source, spec);
+    let has_parallel = contains_any(source, &["ParallelAgent", "parallelagent.New"]);
+    let has_sequential = contains_any(source, &["SequentialAgent", "sequentialagent.New"]);
+    let has_loop = contains_any(source, &["LoopAgent", "loopagent.New"]);
+
+    let mut cursor_place = "START".to_string();
+    if has_loop {
+        let loop_max = extract_loop_max(source);
+        cursor_place = wire_adk_loop(&ordered_steps, loop_max, spec, &cursor_place, &mut ir);
+    }
+
+    if has_parallel && !has_sequential {
+        wire_adk_parallel(&ordered_steps, &var_tools, source, spec, cursor_place, &mut ir);
+    } else {
+        wire_adk_sequential(&ordered_steps, &var_tools, cursor_place, &mut ir);
+    }
+
+    attach_transfer_router(source, ordered_steps, &mut ir);
+    Some(ir)
+}
+
+fn validate_adk_syntax(source: &str, framework: &str) {
+    let mut parser = tree_sitter::Parser::new();
+    let lang = select_adk_language(framework);
+    let _ = parser.set_language(&lang);
+    let _tree = parser.parse(source, None);
+}
+
+fn select_adk_language(framework: &str) -> tree_sitter::Language {
+    if framework == "adk_go" {
+        return tree_sitter_go::LANGUAGE.into();
+    }
+    if framework == "adk_java" {
+        return tree_sitter_java::LANGUAGE.into();
+    }
+    if framework == "adk_ts" {
+        return tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+    }
+    tree_sitter_python::LANGUAGE.into()
+}
+
+fn check_task_mode_violation(
+    source_name: &str,
+    source: &str,
+    spec: &InvariantSpec,
+    ir: &mut PetriNetIr,
+) {
+    if !contains_any(source, &["mode='task'", "mode=\"task\""]) {
+        return;
+    }
+    if spec.control_flow.defaults.forbid_silent_approximation
         && spec.control_flow.allow_approximated_nodes.is_empty()
     {
         ir.push_taint("approximated_nodes");
@@ -101,238 +126,217 @@ pub fn extract_adk_source(
             format!("{source_name}: ADK mode='task' agent cannot be statically bounded"),
         ));
     }
+}
 
-    // Extract named sub-agents & their tools
+fn resolve_ordered_steps(source: &str) -> Vec<String> {
+    let sub_list = extract_sub_agent_list(source);
+    if !sub_list.is_empty() {
+        return sub_list;
+    }
+    let agent_names = extract_agent_names(source);
+    if !agent_names.is_empty() {
+        return agent_names;
+    }
+    vec!["root_agent".to_string()]
+}
+
+fn extract_agent_names(source: &str) -> Vec<String> {
     let agent_name_re = Regex::new(
         r#"(?s)(?:LlmAgent|Agent|llmagent\.New|LlmAgent\.builder\(\))\s*(?:\(|\{)?[^;]{0,240}?(?:name\s*[:=]\s*|\.\s*name\s*\(\s*)['"]([A-Za-z0-9_.-]+)['"]"#,
     )
     .unwrap();
     let mut agent_names: Vec<String> = Vec::new();
     for cap in agent_name_re.captures_iter(source) {
-        let n = cap[1].to_string();
-        if !agent_names.contains(&n) {
-            agent_names.push(n);
+        let name = cap[1].to_string();
+        if !agent_names.contains(&name) {
+            agent_names.push(name);
         }
     }
+    agent_names
+}
 
-    // Extract sub_agents=[a, b, c] / subAgents: [a, b] / SubAgents: []agent.Agent{a, b}
+fn extract_sub_agent_list(source: &str) -> Vec<String> {
     let sub_agents_re = Regex::new(
         r"(?s)(?:sub_agents|subAgents|SubAgents)\s*[:=]\s*(?:\[\]agent\.Agent)?[\[\{\(]([^\]\}\)]+)[\]\}\)]",
     )
     .unwrap();
     let ident_re = Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").unwrap();
-
-    // Check ParallelAgent composition
-    let has_parallel =
-        source.contains("ParallelAgent") || source.contains("parallelagent.New");
-    let has_sequential =
-        source.contains("SequentialAgent") || source.contains("sequentialagent.New");
-    let has_loop = source.contains("LoopAgent") || source.contains("loopagent.New");
-
-    // Extract LoopAgent max_iterations
-    let loop_max_re = Regex::new(r"(?:max_iterations|maxIterations|MaxIterations)\s*[:=]\s*(\d+)").unwrap();
-    let loop_max = loop_max_re
-        .captures(source)
-        .and_then(|c| c[1].parse::<u32>().ok());
-
-    // Collect ordered sub-agent identifiers
     let mut sub_list: Vec<String> = Vec::new();
     for cap in sub_agents_re.captures_iter(source) {
-        for id in ident_re.captures_iter(&cap[1]) {
-            let s = id[0].to_string();
-            if !matches!(s.as_str(), "agent" | "Agent" | "List" | "of") && !sub_list.contains(&s) {
-                sub_list.push(s);
-            }
+        collect_sub_agent_idents(&cap[1], &ident_re, &mut sub_list);
+    }
+    sub_list
+}
+
+fn collect_sub_agent_idents(block: &str, ident_re: &Regex, sub_list: &mut Vec<String>) {
+    for id in ident_re.captures_iter(block) {
+        let ident = &id[0];
+        if !IGNORED_SUB_AGENT_IDENTS.contains(&ident) && !sub_list.iter().any(|s| s == ident) {
+            sub_list.push(ident.to_string());
         }
     }
+}
 
-    // Map variable names to declared tool calls inside the variable's own LlmAgent(...) constructor
-    let mut var_tools: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
+fn extract_loop_max(source: &str) -> Option<u32> {
+    let loop_max_re =
+        Regex::new(r"(?:max_iterations|maxIterations|MaxIterations)\s*[:=]\s*(\d+)").unwrap();
+    loop_max_re
+        .captures(source)
+        .and_then(|c| c[1].parse::<u32>().ok())
+}
+
+fn extract_var_tools(source: &str, spec: &InvariantSpec) -> BTreeMap<String, Vec<String>> {
+    let mut var_tools: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let assign_agent_re = Regex::new(
         r"(?s)([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*(?:new\s+)?(?:LlmAgent|llmagent\.New|LlmAgent\.builder\(\))\s*\(([^)]*)\)",
     )
     .unwrap();
     for cap in assign_agent_re.captures_iter(source) {
-        let var = cap[1].to_string();
         let block = &cap[2];
-        let mut tools = Vec::new();
-        for se in &spec.control_flow.side_effects {
-            if block.contains(&se.tool) {
-                tools.push(se.tool.clone());
-            }
-        }
-        var_tools.insert(var, tools);
-    }
-
-    let ordered_steps: Vec<String> = if !sub_list.is_empty() {
-        sub_list
-    } else if !agent_names.is_empty() {
-        agent_names
-    } else {
-        vec!["root_agent".to_string()]
-    };
-
-    let mut cursor_place = "START".to_string();
-
-    if has_loop {
-        let loop_target = spec
+        let tools = spec
             .control_flow
-            .loops
-            .first()
-            .map(|l| l.target.clone())
-            .unwrap_or_else(|| ordered_steps[0].clone());
-        let loop_place = format!("loop_{}", sanitize_ident(&loop_target));
-        ir.add_transition(Transition {
-            id: format!("enter_{}", sanitize_ident(&loop_target)),
-            label: "enter_loop".into(),
-            inputs: vec![(cursor_place.clone(), 1)],
-            outputs: vec![(loop_place.clone(), 1)],
-            inhibitors: vec![],
-            tool: None,
-            loop_target: None,
-            state_writes: vec![],
-            is_unknown_route: false,
-            is_assumed_guard: false,
-            assumed_note: None,
-        });
+            .side_effects
+            .iter()
+            .filter(|se| block.contains(&se.tool))
+            .map(|se| se.tool.clone())
+            .collect();
+        var_tools.insert(cap[1].to_string(), tools);
+    }
+    var_tools
+}
 
-        let mut inputs = vec![(loop_place.clone(), 1)];
-        if let Some(bound) = loop_max {
-            let budget_p = format!("loop_budget_{}", sanitize_ident(&loop_target));
-            ir.add_permit_place(budget_p.clone(), bound);
-            inputs.push((budget_p, 1));
-        }
+fn wire_adk_loop(
+    ordered_steps: &[String],
+    loop_max: Option<u32>,
+    spec: &InvariantSpec,
+    cursor_place: &str,
+    ir: &mut PetriNetIr,
+) -> String {
+    let loop_target = spec
+        .control_flow
+        .loops
+        .first()
+        .map(|l| l.target.clone())
+        .unwrap_or_else(|| ordered_steps[0].clone());
+    let sanitized = sanitize_ident(&loop_target);
+    let loop_place = format!("loop_{sanitized}");
 
-        ir.add_transition(Transition {
-            id: loop_target.clone(),
-            label: loop_target.clone(),
-            inputs,
-            outputs: vec![(loop_place.clone(), 1)],
-            inhibitors: vec![],
-            tool: None,
-            loop_target: Some(loop_target.clone()),
-            state_writes: vec![],
-            is_unknown_route: false,
-            is_assumed_guard: false,
-            assumed_note: None,
-        });
-        let after_loop = format!("after_{}", sanitize_ident(&loop_target));
-        ir.add_transition(Transition {
-            id: format!("exit_{}", sanitize_ident(&loop_target)),
-            label: "exit_loop".into(),
-            inputs: vec![(loop_place, 1)],
-            outputs: vec![(after_loop.clone(), 1)],
-            inhibitors: vec![],
-            tool: None,
-            loop_target: None,
-            state_writes: vec![],
-            is_unknown_route: false,
-            is_assumed_guard: false,
-            assumed_note: None,
-        });
-        cursor_place = after_loop;
+    ir.add_transition(simple_transition(
+        format!("enter_{sanitized}"),
+        "enter_loop",
+        vec![(cursor_place.to_string(), 1)],
+        vec![(loop_place.clone(), 1)],
+    ));
+
+    let mut body_inputs = vec![(loop_place.clone(), 1)];
+    if let Some(bound) = loop_max {
+        let budget_p = format!("loop_budget_{sanitized}");
+        ir.add_permit_place(budget_p.clone(), bound);
+        body_inputs.push((budget_p, 1));
     }
 
-    if has_parallel && !has_sequential {
-        // Fan-out all steps concurrently -> join to END
-        let mut fan_outs = Vec::new();
-        let mut fan_ins = Vec::new();
-        for step in &ordered_steps {
-            let pin = format!("par_in_{}", sanitize_ident(step));
-            let pout = format!("par_out_{}", sanitize_ident(step));
-            fan_outs.push((pin.clone(), 1));
-            fan_ins.push((pout.clone(), 1));
-            let tool = var_tools
-                .get(step)
-                .and_then(|v| v.first().cloned())
-                .or_else(|| {
-                    spec.control_flow
-                        .side_effects
-                        .iter()
-                        .find(|se| step.contains(&se.tool) || source.contains(&se.tool))
-                        .map(|se| se.tool.clone())
-                });
-            ir.add_transition(Transition {
-                id: step.clone(),
-                label: step.clone(),
-                inputs: vec![(pin, 1)],
-                outputs: vec![(pout, 1)],
-                inhibitors: vec![],
-                tool,
-                loop_target: None,
-                state_writes: vec![],
-                is_unknown_route: false,
-                is_assumed_guard: false,
-                assumed_note: None,
-            });
-        }
-        ir.add_transition(Transition {
-            id: "parallel_fan_out".into(),
-            label: "ParallelAgent::fan_out".into(),
-            inputs: vec![(cursor_place, 1)],
-            outputs: fan_outs,
-            inhibitors: vec![],
-            tool: None,
-            loop_target: None,
-            state_writes: vec![],
-            is_unknown_route: false,
-            is_assumed_guard: false,
-            assumed_note: None,
-        });
-        ir.add_transition(Transition {
-            id: "parallel_join".into(),
-            label: "ParallelAgent::join".into(),
-            inputs: fan_ins,
-            outputs: vec![("END".into(), 1)],
-            inhibitors: vec![],
-            tool: None,
-            loop_target: None,
-            state_writes: vec![],
-            is_unknown_route: false,
-            is_assumed_guard: false,
-            assumed_note: None,
-        });
-    } else {
-        // Sequential pipeline: step_0 -> step_1 -> ... -> END
-        for (idx, step) in ordered_steps.iter().enumerate() {
-            let next_place = if idx + 1 == ordered_steps.len() {
-                "END".to_string()
-            } else {
-                format!("after_{}", sanitize_ident(step))
-            };
-            let tool = var_tools
-                .get(step)
-                .and_then(|v| v.first().cloned())
-                .or_else(|| Some(step.clone()));
-            ir.add_transition(Transition {
-                id: step.clone(),
-                label: step.clone(),
-                inputs: vec![(cursor_place.clone(), 1)],
-                outputs: vec![(next_place.clone(), 1)],
-                inhibitors: vec![],
-                tool,
-                loop_target: None,
-                state_writes: vec![],
-                is_unknown_route: false,
-                is_assumed_guard: false,
-                assumed_note: None,
-            });
-            cursor_place = next_place;
-        }
-    }
+    let mut body_tr = simple_transition(
+        loop_target.clone(),
+        loop_target.clone(),
+        body_inputs,
+        vec![(loop_place.clone(), 1)],
+    );
+    body_tr.loop_target = Some(loop_target);
+    ir.add_transition(body_tr);
 
-    // Check explicit sub-agent transfer router if present
-    if source.contains("transfer_to_agent") || source.contains("transferToAgent") {
-        let has_fallback = source.contains("_unknown")
-            || source.contains("fallback")
-            || source.contains("default");
-        ir.routers.push(RouterNode {
-            name: "transfer_router".into(),
-            routes: ordered_steps,
-            has_unknown_fallback: has_fallback,
-        });
-    }
+    let after_loop = format!("after_{sanitized}");
+    ir.add_transition(simple_transition(
+        format!("exit_{sanitized}"),
+        "exit_loop",
+        vec![(loop_place, 1)],
+        vec![(after_loop.clone(), 1)],
+    ));
+    after_loop
+}
 
-    Some(ir)
+fn wire_adk_parallel(
+    ordered_steps: &[String],
+    var_tools: &BTreeMap<String, Vec<String>>,
+    source: &str,
+    spec: &InvariantSpec,
+    cursor_place: String,
+    ir: &mut PetriNetIr,
+) {
+    let mut fan_outs = Vec::new();
+    let mut fan_ins = Vec::new();
+    for step in ordered_steps {
+        let pin = format!("par_in_{}", sanitize_ident(step));
+        let pout = format!("par_out_{}", sanitize_ident(step));
+        fan_outs.push((pin.clone(), 1));
+        fan_ins.push((pout.clone(), 1));
+        let mut tr = simple_transition(step.clone(), step.clone(), vec![(pin, 1)], vec![(pout, 1)]);
+        tr.tool = resolve_parallel_tool(step, var_tools, source, spec);
+        ir.add_transition(tr);
+    }
+    ir.add_transition(simple_transition(
+        "parallel_fan_out",
+        "ParallelAgent::fan_out",
+        vec![(cursor_place, 1)],
+        fan_outs,
+    ));
+    ir.add_transition(simple_transition(
+        "parallel_join",
+        "ParallelAgent::join",
+        fan_ins,
+        vec![("END".into(), 1)],
+    ));
+}
+
+fn resolve_parallel_tool(
+    step: &str,
+    var_tools: &BTreeMap<String, Vec<String>>,
+    source: &str,
+    spec: &InvariantSpec,
+) -> Option<String> {
+    if let Some(tool) = var_tools.get(step).and_then(|v| v.first()) {
+        return Some(tool.clone());
+    }
+    spec.control_flow
+        .side_effects
+        .iter()
+        .find(|se| step.contains(&se.tool) || source.contains(&se.tool))
+        .map(|se| se.tool.clone())
+}
+
+fn wire_adk_sequential(
+    ordered_steps: &[String],
+    var_tools: &BTreeMap<String, Vec<String>>,
+    mut cursor_place: String,
+    ir: &mut PetriNetIr,
+) {
+    for (idx, step) in ordered_steps.iter().enumerate() {
+        let next_place = if idx + 1 == ordered_steps.len() {
+            "END".to_string()
+        } else {
+            format!("after_{}", sanitize_ident(step))
+        };
+        let mut tr = simple_transition(
+            step.clone(),
+            step.clone(),
+            vec![(cursor_place, 1)],
+            vec![(next_place.clone(), 1)],
+        );
+        tr.tool = var_tools
+            .get(step)
+            .and_then(|v| v.first().cloned())
+            .or_else(|| Some(step.clone()));
+        ir.add_transition(tr);
+        cursor_place = next_place;
+    }
+}
+
+fn attach_transfer_router(source: &str, ordered_steps: Vec<String>, ir: &mut PetriNetIr) {
+    if !contains_any(source, &["transfer_to_agent", "transferToAgent"]) {
+        return;
+    }
+    ir.routers.push(RouterNode {
+        name: "transfer_router".into(),
+        routes: ordered_steps,
+        has_unknown_fallback: contains_any(source, FALLBACK_ROUTE_NAMES),
+    });
 }

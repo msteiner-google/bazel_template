@@ -65,37 +65,8 @@ impl IapAuthenticator {
             jwks,
         })
     }
-}
 
-#[async_trait]
-impl Authenticator for IapAuthenticator {
-    fn provider(&self) -> &'static str {
-        "iap"
-    }
-
-    async fn authenticate(
-        &self,
-        headers: &HeaderMap,
-    ) -> Result<Option<AuthenticatedUser>, AuthError> {
-        let Some(raw_assertion) = headers.get(&IAP_JWT_HEADER_NAME) else {
-            return Ok(None);
-        };
-
-        let token = raw_assertion
-            .to_str()
-            .map_err(|_| {
-                AuthError::InvalidToken(format!(
-                    "{IAP_JWT_HEADER} header contains non-UTF-8 bytes"
-                ))
-            })?
-            .trim();
-
-        if token.is_empty() {
-            return Err(AuthError::InvalidToken(format!(
-                "empty {IAP_JWT_HEADER} header"
-            )));
-        }
-
+    async fn verify_assertion(&self, token: &str) -> Result<IapClaims, AuthError> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|e| AuthError::InvalidToken(format!("malformed IAP JWT header: {e}")))?;
 
@@ -111,8 +82,9 @@ impl Authenticator for IapAuthenticator {
             .get_jwk(header.kid.as_deref(), Algorithm::ES256)
             .await?;
 
-        let decoding_key = DecodingKey::from_jwk(&jwk)
-            .map_err(|e| AuthError::InvalidToken(format!("failed to build decoding key from JWK: {e}")))?;
+        let decoding_key = DecodingKey::from_jwk(&jwk).map_err(|e| {
+            AuthError::InvalidToken(format!("failed to build decoding key from JWK: {e}"))
+        })?;
 
         let mut validation = Validation::new(Algorithm::ES256);
         validation.validate_exp = true;
@@ -122,8 +94,10 @@ impl Authenticator for IapAuthenticator {
 
         let token_data = jsonwebtoken::decode::<IapClaims>(token, &decoding_key, &validation)
             .map_err(|e| AuthError::InvalidToken(format!("IAP JWT verification failed: {e}")))?;
-        let claims = token_data.claims;
+        Ok(token_data.claims)
+    }
 
+    fn user_from_claims(&self, claims: IapClaims) -> Result<AuthenticatedUser, AuthError> {
         let email = claims
             .email
             .as_deref()
@@ -154,11 +128,51 @@ impl Authenticator for IapAuthenticator {
             ));
         }
 
-        Ok(Some(AuthenticatedUser {
+        Ok(AuthenticatedUser {
             user_id,
             email,
             provider: self.provider(),
-        }))
+        })
+    }
+}
+
+fn extract_iap_assertion(headers: &HeaderMap) -> Result<Option<&str>, AuthError> {
+    let Some(raw_assertion) = headers.get(&IAP_JWT_HEADER_NAME) else {
+        return Ok(None);
+    };
+
+    let token = raw_assertion
+        .to_str()
+        .map_err(|_| {
+            AuthError::InvalidToken(format!(
+                "{IAP_JWT_HEADER} header contains non-UTF-8 bytes"
+            ))
+        })?
+        .trim();
+
+    if token.is_empty() {
+        return Err(AuthError::InvalidToken(format!(
+            "empty {IAP_JWT_HEADER} header"
+        )));
+    }
+    Ok(Some(token))
+}
+
+#[async_trait]
+impl Authenticator for IapAuthenticator {
+    fn provider(&self) -> &'static str {
+        "iap"
+    }
+
+    async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<AuthenticatedUser>, AuthError> {
+        let Some(token) = extract_iap_assertion(headers)? else {
+            return Ok(None);
+        };
+        let claims = self.verify_assertion(token).await?;
+        self.user_from_claims(claims).map(Some)
     }
 }
 

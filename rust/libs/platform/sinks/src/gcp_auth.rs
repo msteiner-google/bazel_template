@@ -55,6 +55,13 @@ impl std::fmt::Debug for GcpTokenProvider {
     }
 }
 
+fn fresh_cached_token(cached: &Option<CachedToken>, now: DateTime<Utc>) -> Option<String> {
+    cached
+        .as_ref()
+        .filter(|entry| entry.expires_at > now + ChronoDuration::seconds(REFRESH_MARGIN_SECS))
+        .map(|entry| entry.token.clone())
+}
+
 impl GcpTokenProvider {
     pub fn new() -> Result<Self, SinkError> {
         Self::with_metadata_url(DEFAULT_METADATA_URL)
@@ -84,59 +91,54 @@ impl GcpTokenProvider {
         }
     }
 
-    pub async fn access_token(&self) -> Result<String, SinkError> {
+    fn resolve_direct_token(&self) -> Option<String> {
         if let Some(ref token) = self.static_token {
-            return Ok(token.clone());
+            return Some(token.clone());
         }
+        std::env::var(ENV_ACCESS_TOKEN)
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    }
 
-        if let Ok(env_token) = std::env::var(ENV_ACCESS_TOKEN) {
-            let trimmed = env_token.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
-            }
-        }
-
-        let now = Utc::now();
-        {
-            let guard = self.cache.read().await;
-            if let Some(ref cached) = *guard {
-                if cached.expires_at > now + ChronoDuration::seconds(REFRESH_MARGIN_SECS) {
-                    return Ok(cached.token.clone());
-                }
-            }
-        }
-
-        let mut guard = self.cache.write().await;
-        let now = Utc::now();
-        if let Some(ref cached) = *guard {
-            if cached.expires_at > now + ChronoDuration::seconds(REFRESH_MARGIN_SECS) {
-                return Ok(cached.token.clone());
-            }
-        }
-
+    async fn fetch_fresh_token(&self) -> Result<CachedToken, SinkError> {
         let metadata_err = match self.fetch_from_metadata_server().await {
             Ok(cached) => {
                 debug!("acquired GCP access token from metadata server");
-                let token = cached.token.clone();
-                *guard = Some(cached);
-                return Ok(token);
+                return Ok(cached);
             }
             Err(err) => err,
         };
 
-        let gcloud_err = match self.fetch_from_gcloud().await {
-            Ok(cached) => {
-                debug!("acquired GCP access token from gcloud CLI");
-                let token = cached.token.clone();
-                *guard = Some(cached);
-                return Ok(token);
-            }
-            Err(err) => err,
-        };
+        self.fetch_from_gcloud()
+            .await
+            .inspect(|_| debug!("acquired GCP access token from gcloud CLI"))
+            .map_err(|gcloud_err| {
+                SinkError::Transient(format!(
+                    "failed to acquire GCP access token: metadata server error ({metadata_err}); gcloud fallback error ({gcloud_err})"
+                ))
+            })
+    }
 
-        Err(SinkError::Transient(format!(
-            "failed to acquire GCP access token: metadata server error ({metadata_err}); gcloud fallback error ({gcloud_err})"
-        )))
+    pub async fn access_token(&self) -> Result<String, SinkError> {
+        if let Some(token) = self.resolve_direct_token() {
+            return Ok(token);
+        }
+
+        let cached_read = fresh_cached_token(&*self.cache.read().await, Utc::now());
+        if let Some(token) = cached_read {
+            return Ok(token);
+        }
+
+        let mut guard = self.cache.write().await;
+        if let Some(token) = fresh_cached_token(&guard, Utc::now()) {
+            return Ok(token);
+        }
+
+        let cached = self.fetch_fresh_token().await?;
+        let token = cached.token.clone();
+        *guard = Some(cached);
+        Ok(token)
     }
 
     async fn fetch_from_metadata_server(&self) -> Result<CachedToken, String> {

@@ -11,16 +11,54 @@ pub mod z3_solver;
 use boundary::{ModuleEdges, audit_boundaries, scan_repo_module_edges};
 use extractors::{detect_framework, extract_repo_ir};
 use mutants::run_mutant_suite;
-use receipt::{VerificationReceipt, VerificationStatus, ViolatedClaim};
+use petri_ir::PetriNetIr;
+use receipt::{BoundaryViolation, ProvenClaim, VerificationReceipt, VerificationStatus, ViolatedClaim};
 use sha2::{Digest, Sha256};
 use spec::InvariantSpec;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use trace_conformance::check_trace_conformance;
+use walkdir::{DirEntry, WalkDir};
 use z3_solver::verify_petri_net;
 
 pub const VERIFIER_VERSION: &str = "0.1.0";
 
+const TIER_A_ONLY_FRAMEWORKS: &[&str] = &["langchain_py", "langchain_ts"];
+const CACHE_IGNORED_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "dist"];
+const CACHE_EXCLUDED_SUFFIXES: &[&str] = &[
+    "agent-verification-receipt.json",
+    "local-audit.json",
+    "CODEHEALTH_LOCAL.md",
+];
+
 pub struct VerificationEngine;
+
+struct VerifyAccumulator {
+    proven: Vec<ProvenClaim>,
+    violated: Vec<ViolatedClaim>,
+    assumed: Vec<String>,
+    unverified: Vec<String>,
+    taint_flags: Vec<String>,
+    trace_conformance_passed: Option<bool>,
+}
+
+impl VerifyAccumulator {
+    fn new(spec: &InvariantSpec) -> Self {
+        Self {
+            proven: Vec::new(),
+            violated: Vec::new(),
+            assumed: spec.assumptions.clone(),
+            unverified: Vec::new(),
+            taint_flags: Vec::new(),
+            trace_conformance_passed: None,
+        }
+    }
+
+    fn finalize_dedup(&mut self) {
+        dedup_vec(&mut self.assumed);
+        dedup_vec(&mut self.unverified);
+        dedup_vec(&mut self.taint_flags);
+    }
+}
 
 impl VerificationEngine {
     /// Verifies `repo_root` against an out-of-band `InvariantSpec`.
@@ -33,130 +71,19 @@ impl VerificationEngine {
     ) -> VerificationReceipt {
         let detected = detect_framework(repo_root, &spec.framework);
         let commit = commit_sha.unwrap_or_else(|| read_git_head(repo_root));
+        let boundary_violations = run_boundary_audit(repo_root, spec, precomputed_edges);
+        let tier_a_only = TIER_A_ONLY_FRAMEWORKS.contains(&detected.framework.as_str());
 
-        // 1. Tier A: Unscoped transitive TCB import & call-expression boundary audit
-        let owned_edges;
-        let edges = match precomputed_edges {
-            Some(e) => e,
-            None => {
-                owned_edges = scan_repo_module_edges(repo_root);
-                &owned_edges
-            }
-        };
-        let boundary_violations = audit_boundaries(&spec.boundaries, edges);
-
-        // 2. Tier B: Graph extraction -> Shared Petri IR -> Embedded Z3 proofs
-        let mut proven = Vec::new();
-        let mut violated = Vec::new();
-        let mut assumed = spec.assumptions.clone();
-        let mut unverified = Vec::new();
-        let mut taint_flags = Vec::new();
-        let mut trace_conformance_passed: Option<bool> = None;
-
-        if matches!(detected.framework.as_str(), "langchain_py" | "langchain_ts") {
-            if !spec.boundaries.is_empty() && boundary_violations.is_empty() {
-                proven.push(receipt::ProvenClaim {
-                    claim: "tcb_boundary_isolation".into(),
-                    solver: z3_ffi::z3_version_string(),
-                    method: "static_dsm".into(),
-                    scope: format!("{} boundary rule(s) (Tier A)", spec.boundaries.len()),
-                });
-            }
-        } else if let Some(ir) = extract_repo_ir(repo_root, &detected.framework, spec) {
-            if !spec.boundaries.is_empty() && boundary_violations.is_empty() {
-                proven.push(receipt::ProvenClaim {
-                    claim: "tcb_boundary_isolation".into(),
-                    solver: z3_ffi::z3_version_string(),
-                    method: "static_dsm".into(),
-                    scope: format!("{} boundary rule(s)", spec.boundaries.len()),
-                });
-            }
-
-            let solver_rep = verify_petri_net(&ir, &spec.control_flow);
-            proven.extend(solver_rep.proven);
-            violated.extend(solver_rep.violated);
-            unverified.extend(ir.unverified_notes.clone());
-            unverified.extend(solver_rep.unverified);
-            assumed.extend(ir.assumed_notes.clone());
-            assumed.extend(solver_rep.assumed);
-            taint_flags.extend(ir.taint_flags.clone());
-
-            // 3. Runtime trace conformance (required to clear "unexecuted_model" taint on non-Petri runtimes)
-            let tc = check_trace_conformance(
-                repo_root,
-                &spec.trace_conformance.trace_globs,
-                &ir,
-            );
-            if tc.files_checked > 0 {
-                trace_conformance_passed = Some(tc.passed);
-                if !tc.passed {
-                    for f in tc.failures {
-                        violated.push(ViolatedClaim {
-                            claim: "trace_conformance".into(),
-                            reason: f,
-                            counterexample_trace: vec![],
-                        });
-                    }
-                }
-            } else if !ir.executable_runtime {
-                push_unique(&mut taint_flags, "unexecuted_model");
-                if spec.trace_conformance.require_conformance {
-                    violated.push(ViolatedClaim {
-                        claim: "trace_conformance_required".into(),
-                        reason: "require_conformance is true but no trace files matched trace_globs"
-                            .into(),
-                        counterexample_trace: vec![],
-                    });
-                }
-            }
-        } else {
-            if !spec.boundaries.is_empty() && boundary_violations.is_empty() {
-                proven.push(receipt::ProvenClaim {
-                    claim: "tcb_boundary_isolation".into(),
-                    solver: z3_ffi::z3_version_string(),
-                    method: "static_dsm".into(),
-                    scope: format!("{} boundary rule(s)", spec.boundaries.len()),
-                });
-            }
-            if !spec.control_flow.loops.is_empty() || !spec.control_flow.side_effects.is_empty() {
-                unverified.push(
-                    "no workflow graph (StateGraph / ADK workflow / Petri YAML) discovered in repo"
-                        .to_string(),
-                );
-            }
+        let mut acc = VerifyAccumulator::new(spec);
+        record_boundary_proof(spec, &boundary_violations, tier_a_only, &mut acc);
+        if !tier_a_only {
+            verify_tier_b(repo_root, &detected.framework, spec, &mut acc);
         }
+        let guard_mutation_score_pct = apply_mutant_suite(repo_root, spec, &mut acc);
 
-        // 4. Fail-closed negative mutant suite
-        let mutant_rep = run_mutant_suite(repo_root, spec);
-        let guard_mutation_score_pct = mutant_rep.mutation_score_pct();
-        if spec.mutants.require_all_rejected && !mutant_rep.survived.is_empty() {
-            for survived in mutant_rep.survived {
-                violated.push(ViolatedClaim {
-                    claim: format!("mutant_survived:{survived}"),
-                    reason: format!(
-                        "fail-closed negative mutant '{survived}' passed verification instead of being rejected"
-                    ),
-                    counterexample_trace: vec![survived],
-                });
-            }
-        }
-
-        dedup_vec(&mut assumed);
-        dedup_vec(&mut unverified);
-        dedup_vec(&mut taint_flags);
-
-        let tainted = !taint_flags.is_empty();
-        let status = if !violated.is_empty() || !boundary_violations.is_empty() {
-            VerificationStatus::Violated
-        } else if tainted {
-            VerificationStatus::Tainted
-        } else if proven.is_empty() && unverified.is_empty() {
-            VerificationStatus::Skipped
-        } else if !assumed.is_empty() {
-            VerificationStatus::ProvenWithAssumptions
-        } else {
-            VerificationStatus::Proven
-        };
+        acc.finalize_dedup();
+        let tainted = !acc.taint_flags.is_empty();
+        let status = determine_status(&acc, !boundary_violations.is_empty());
 
         VerificationReceipt {
             schema_version: "1.0".to_string(),
@@ -167,14 +94,14 @@ impl VerificationEngine {
             verifier_version: VERIFIER_VERSION.to_string(),
             status,
             tainted,
-            proven,
-            violated,
-            assumed,
-            unverified,
-            taint_flags,
+            proven: acc.proven,
+            violated: acc.violated,
+            assumed: acc.assumed,
+            unverified: acc.unverified,
+            taint_flags: acc.taint_flags,
             boundary_violations,
             guard_mutation_score_pct,
-            trace_conformance_passed,
+            trace_conformance_passed: acc.trace_conformance_passed,
         }
     }
 
@@ -186,30 +113,7 @@ impl VerificationEngine {
         hasher.update(b"\0spec\0");
         hasher.update(spec_bytes);
 
-        let mut files = Vec::new();
-        for entry in walkdir::WalkDir::new(repo_root)
-            .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy();
-                !matches!(name.as_ref(), ".git" | "node_modules" | "target" | ".venv" | "dist")
-            })
-            .flatten()
-        {
-            if entry.file_type().is_file() {
-                if let Ok(rel) = entry.path().strip_prefix(repo_root) {
-                    let s = rel.to_string_lossy().replace('\\', "/");
-                    if !s.starts_with(".codehealth/cache/")
-                        && !s.ends_with("agent-verification-receipt.json")
-                        && !s.ends_with("local-audit.json")
-                        && !s.ends_with("CODEHEALTH_LOCAL.md")
-                    {
-                        files.push((s, entry.path().to_path_buf()));
-                    }
-                }
-            }
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (rel, path) in files {
+        for (rel, path) in collect_cache_files(repo_root) {
             if let Ok(bytes) = std::fs::read(&path) {
                 hasher.update(b"\0file:");
                 hasher.update(rel.as_bytes());
@@ -219,6 +123,185 @@ impl VerificationEngine {
         }
         hex::encode(hasher.finalize())
     }
+}
+
+fn run_boundary_audit(
+    repo_root: &Path,
+    spec: &InvariantSpec,
+    precomputed_edges: Option<&[ModuleEdges]>,
+) -> Vec<BoundaryViolation> {
+    if let Some(edges) = precomputed_edges {
+        return audit_boundaries(&spec.boundaries, edges);
+    }
+    let scanned = scan_repo_module_edges(repo_root);
+    audit_boundaries(&spec.boundaries, &scanned)
+}
+
+fn record_boundary_proof(
+    spec: &InvariantSpec,
+    boundary_violations: &[BoundaryViolation],
+    tier_a_only: bool,
+    acc: &mut VerifyAccumulator,
+) {
+    if spec.boundaries.is_empty() || !boundary_violations.is_empty() {
+        return;
+    }
+    let suffix = if tier_a_only { " (Tier A)" } else { "" };
+    acc.proven.push(ProvenClaim {
+        claim: "tcb_boundary_isolation".into(),
+        solver: z3_ffi::z3_version_string(),
+        method: "static_dsm".into(),
+        scope: format!("{} boundary rule(s){suffix}", spec.boundaries.len()),
+    });
+}
+
+fn verify_tier_b(
+    repo_root: &Path,
+    framework: &str,
+    spec: &InvariantSpec,
+    acc: &mut VerifyAccumulator,
+) {
+    let Some(ir) = extract_repo_ir(repo_root, framework, spec) else {
+        record_missing_graph_if_needed(spec, acc);
+        return;
+    };
+
+    let solver_rep = verify_petri_net(&ir, &spec.control_flow);
+    acc.proven.extend(solver_rep.proven);
+    acc.violated.extend(solver_rep.violated);
+    acc.unverified.extend(ir.unverified_notes.clone());
+    acc.unverified.extend(solver_rep.unverified);
+    acc.assumed.extend(ir.assumed_notes.clone());
+    acc.assumed.extend(solver_rep.assumed);
+    acc.taint_flags.extend(ir.taint_flags.clone());
+
+    apply_trace_conformance(repo_root, &ir, spec, acc);
+}
+
+fn record_missing_graph_if_needed(spec: &InvariantSpec, acc: &mut VerifyAccumulator) {
+    if !spec.control_flow.loops.is_empty() || !spec.control_flow.side_effects.is_empty() {
+        acc.unverified.push(
+            "no workflow graph (StateGraph / ADK workflow / Petri YAML) discovered in repo"
+                .to_string(),
+        );
+    }
+}
+
+fn apply_trace_conformance(
+    repo_root: &Path,
+    ir: &PetriNetIr,
+    spec: &InvariantSpec,
+    acc: &mut VerifyAccumulator,
+) {
+    let tc = check_trace_conformance(repo_root, &spec.trace_conformance.trace_globs, ir);
+    if tc.files_checked > 0 {
+        acc.trace_conformance_passed = Some(tc.passed);
+        record_trace_failures(tc.passed, tc.failures, acc);
+        return;
+    }
+    if !ir.executable_runtime {
+        record_unexecuted_model_taint(spec.trace_conformance.require_conformance, acc);
+    }
+}
+
+fn record_trace_failures(passed: bool, failures: Vec<String>, acc: &mut VerifyAccumulator) {
+    if passed {
+        return;
+    }
+    for reason in failures {
+        acc.violated.push(ViolatedClaim {
+            claim: "trace_conformance".into(),
+            reason,
+            counterexample_trace: vec![],
+        });
+    }
+}
+
+fn record_unexecuted_model_taint(require_conformance: bool, acc: &mut VerifyAccumulator) {
+    push_unique(&mut acc.taint_flags, "unexecuted_model");
+    if require_conformance {
+        acc.violated.push(ViolatedClaim {
+            claim: "trace_conformance_required".into(),
+            reason: "require_conformance is true but no trace files matched trace_globs".into(),
+            counterexample_trace: vec![],
+        });
+    }
+}
+
+fn apply_mutant_suite(
+    repo_root: &Path,
+    spec: &InvariantSpec,
+    acc: &mut VerifyAccumulator,
+) -> Option<f64> {
+    let mutant_rep = run_mutant_suite(repo_root, spec);
+    let score = mutant_rep.mutation_score_pct();
+    if spec.mutants.require_all_rejected {
+        for survived in mutant_rep.survived {
+            acc.violated.push(ViolatedClaim {
+                claim: format!("mutant_survived:{survived}"),
+                reason: format!(
+                    "fail-closed negative mutant '{survived}' passed verification instead of being rejected"
+                ),
+                counterexample_trace: vec![survived],
+            });
+        }
+    }
+    score
+}
+
+fn determine_status(acc: &VerifyAccumulator, has_boundary_violations: bool) -> VerificationStatus {
+    if !acc.violated.is_empty() || has_boundary_violations {
+        return VerificationStatus::Violated;
+    }
+    if !acc.taint_flags.is_empty() {
+        return VerificationStatus::Tainted;
+    }
+    if acc.proven.is_empty() && acc.unverified.is_empty() {
+        return VerificationStatus::Skipped;
+    }
+    if !acc.assumed.is_empty() {
+        return VerificationStatus::ProvenWithAssumptions;
+    }
+    VerificationStatus::Proven
+}
+
+fn collect_cache_files(repo_root: &Path) -> Vec<(String, PathBuf)> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(repo_root)
+        .into_iter()
+        .filter_entry(is_cache_walk_entry)
+        .flatten()
+    {
+        if let Some(item) = cache_entry_pair(&entry, repo_root) {
+            files.push(item);
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn is_cache_walk_entry(entry: &DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy();
+    !CACHE_IGNORED_DIRS.contains(&name.as_ref())
+}
+
+fn cache_entry_pair(entry: &DirEntry, repo_root: &Path) -> Option<(String, PathBuf)> {
+    if !entry.file_type().is_file() {
+        return None;
+    }
+    let rel = entry.path().strip_prefix(repo_root).ok()?;
+    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+    if is_cache_excluded_path(&rel_posix) {
+        return None;
+    }
+    Some((rel_posix, entry.path().to_path_buf()))
+}
+
+fn is_cache_excluded_path(rel_posix: &str) -> bool {
+    rel_posix.starts_with(".codehealth/cache/")
+        || CACHE_EXCLUDED_SUFFIXES
+            .iter()
+            .any(|suffix| rel_posix.ends_with(suffix))
 }
 
 fn push_unique(v: &mut Vec<String>, item: &str) {

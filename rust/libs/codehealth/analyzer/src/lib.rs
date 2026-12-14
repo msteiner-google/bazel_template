@@ -1,5 +1,11 @@
 pub mod agent_verify;
 pub mod ast_engine;
+mod ast_hygiene;
+mod ast_imports;
+mod ast_inline_tests;
+mod ast_metrics;
+mod ast_syntax;
+pub mod ast_types;
 pub mod cache;
 pub mod clones;
 pub mod config;

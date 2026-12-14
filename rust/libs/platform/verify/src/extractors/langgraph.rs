@@ -1,10 +1,17 @@
-use crate::petri_ir::{PetriNetIr, RouterNode, StateWrite, Transition, sanitize_ident};
+use super::{
+    DEFAULT_SKIP_DIRS, FALLBACK_ROUTE_NAMES, add_state_write, collect_repo_files,
+    simple_transition,
+};
+use crate::petri_ir::{PetriNetIr, RouterNode, Transition, sanitize_ident};
 use crate::spec::InvariantSpec;
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use walkdir::WalkDir;
+
+const LANGGRAPH_EXTENSIONS: &[&str] = &["py", "ts", "tsx", "js"];
+
+type ConditionalEdge = (String, String, Vec<String>, bool);
 
 #[derive(Debug, Deserialize)]
 struct ExportedLangGraphJson {
@@ -29,6 +36,15 @@ struct ExportedEdge {
     conditional: bool,
 }
 
+#[derive(Default)]
+struct ParsedLangGraph {
+    nodes: BTreeSet<String>,
+    edges: Vec<(String, String)>,
+    cond_edges: Vec<ConditionalEdge>,
+    commutative_keys: BTreeSet<String>,
+    node_fn_map: BTreeMap<String, String>,
+}
+
 /// Extracts a `PetriNetIr` from a LangGraph Python or TypeScript repo.
 /// Prefers static `tree-sitter` / source extraction, and also supports test-exported
 /// `.codehealth/graphs/*.json` (`app.get_graph().to_json()`) without ever executing repo code.
@@ -37,70 +53,40 @@ pub fn extract_langgraph_repo(
     framework: &str,
     spec: &InvariantSpec,
 ) -> Option<PetriNetIr> {
-    // 1. Check test-exported static graph JSON in `.codehealth/graphs/*.json`
-    let graphs_dir = repo_root.join(".codehealth/graphs");
-    if graphs_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&graphs_dir) {
-            let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths {
-                if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                    if let Ok(content) = std::fs::read_to_string(&p) {
-                        if let Some(ir) = parse_exported_graph_json(
-                            &p.file_name().unwrap().to_string_lossy(),
-                            &content,
-                            framework,
-                        ) {
-                            return Some(ir);
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(ir) = extract_exported_graph_json_repo(repo_root, framework) {
+        return Some(ir);
     }
-
-    // 2. Scan source files statically for StateGraph definitions
-    let mut files = Vec::new();
-    for entry in WalkDir::new(repo_root)
+    let files = collect_repo_files(repo_root, DEFAULT_SKIP_DIRS, LANGGRAPH_EXTENSIONS, true);
+    files
         .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                ".git" | "node_modules" | "target" | ".venv" | "__pycache__" | "dist" | ".codehealth"
-            )
-        })
-        .flatten()
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(repo_root) else {
-            continue;
-        };
-        let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        if rel_posix.contains("mutants/") || rel_posix.starts_with("tests/") {
-            continue;
-        }
-        if matches!(
-            entry.path().extension().and_then(|e| e.to_str()),
-            Some("py" | "ts" | "tsx" | "js")
-        ) {
-            files.push((rel_posix, entry.path().to_path_buf()));
-        }
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+        .find_map(|(rel, path)| extract_langgraph_file(&rel, &path, framework, spec))
+}
 
-    for (rel, path) in files {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            if content.contains("StateGraph") {
-                if let Some(ir) = extract_langgraph_source(&rel, &content, framework, spec) {
-                    return Some(ir);
-                }
-            }
-        }
-    }
-    None
+fn extract_exported_graph_json_repo(repo_root: &Path, framework: &str) -> Option<PetriNetIr> {
+    let graphs_dir = repo_root.join(".codehealth/graphs");
+    let entries = std::fs::read_dir(&graphs_dir).ok()?;
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .find_map(|p| parse_exported_graph_file(&p, framework))
+}
+
+fn parse_exported_graph_file(path: &Path, framework: &str) -> Option<PetriNetIr> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let name = path.file_name()?.to_string_lossy();
+    parse_exported_graph_json(&name, &content, framework)
+}
+
+fn extract_langgraph_file(
+    rel: &str,
+    path: &Path,
+    framework: &str,
+    spec: &InvariantSpec,
+) -> Option<PetriNetIr> {
+    let content = std::fs::read_to_string(path).ok()?;
+    extract_langgraph_source(rel, &content, framework, spec)
 }
 
 pub fn parse_exported_graph_json(
@@ -122,9 +108,12 @@ pub fn parse_exported_graph_json(
     let edges: Vec<(String, String)> = g
         .edges
         .iter()
-        .map(|e| (normalize_lg_endpoint(&e.source), normalize_lg_endpoint(&e.target)))
+        .map(|e| {
+            let _ = e.conditional;
+            (normalize_lg_endpoint(&e.source), normalize_lg_endpoint(&e.target))
+        })
         .collect();
-    let cond_edges: Vec<(String, String, Vec<String>, bool)> = Vec::new();
+    let cond_edges: Vec<ConditionalEdge> = Vec::new();
     Some(build_langgraph_petri_ir(
         name,
         framework,
@@ -145,181 +134,230 @@ pub fn extract_langgraph_source(
     if !source.contains("StateGraph") {
         return None;
     }
+    validate_langgraph_syntax(source_name, source, framework);
 
-    // Verify file parses cleanly with tree-sitter for the target language
-    let mut parser = tree_sitter::Parser::new();
-    let lang = if framework == "langgraph_ts" || source_name.ends_with(".ts") || source_name.ends_with(".tsx") {
-        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-    } else if source_name.ends_with(".js") {
-        tree_sitter_javascript::LANGUAGE.into()
-    } else {
-        tree_sitter_python::LANGUAGE.into()
-    };
-    let _ = parser.set_language(&lang);
-    let _tree = parser.parse(source, None);
-
-    let mut nodes: BTreeSet<String> = BTreeSet::new();
-    let mut edges: Vec<(String, String)> = Vec::new();
-    let mut cond_edges: Vec<(String, String, Vec<String>, bool)> = Vec::new();
-
-    // Detect commutative reducers in State TypedDict / Annotation (e.g., `Annotated[list, operator.add]`)
-    let mut commutative_keys: BTreeSet<String> = BTreeSet::new();
-    let py_reducer_re = Regex::new(
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Annotated\[[^\]]*(?:operator\.add|add_messages|add)",
-    )
-    .unwrap();
-    for cap in py_reducer_re.captures_iter(source) {
-        commutative_keys.insert(cap[1].to_string());
-    }
-    let ts_reducer_re = Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Annotation<[^>]+>\s*\(\s*\{\s*reducer").unwrap();
-    for cap in ts_reducer_re.captures_iter(source) {
-        commutative_keys.insert(cap[1].to_string());
-    }
-
-    // add_node("name", fn_name) / addNode("name", fnName)
-    let add_node_re = Regex::new(
-        r#"\.(?:add_node|addNode)\s*\(\s*['"]([A-Za-z0-9_.-]+)['"](?:\s*,\s*([A-Za-z0-9_.]+))?"#,
-    )
-    .unwrap();
-    let mut node_fn_map: BTreeMap<String, String> = BTreeMap::new();
-    for cap in add_node_re.captures_iter(source) {
-        let name = cap[1].to_string();
-        nodes.insert(name.clone());
-        if let Some(fn_m) = cap.get(2) {
-            node_fn_map.insert(name, fn_m.as_str().to_string());
-        }
-    }
-
-    // set_entry_point("name")
-    let entry_re = Regex::new(r#"\.(?:set_entry_point|setEntryPoint)\s*\(\s*['"]([A-Za-z0-9_.-]+)['"]"#).unwrap();
-    for cap in entry_re.captures_iter(source) {
-        edges.push(("START".to_string(), cap[1].to_string()));
-        nodes.insert(cap[1].to_string());
-    }
-
-    // add_edge(START, "a") / addEdge("__start__", "a") / add_edge("a", "b") / add_edge("b", END)
-    let add_edge_re = Regex::new(
-        r#"\.(?:add_edge|addEdge)\s*\(\s*(?:['"]([A-Za-z0-9_.-]+)['"]|(START|END|__start__|__end__))\s*,\s*(?:['"]([A-Za-z0-9_.-]+)['"]|(START|END|__start__|__end__))\s*\)"#,
-    )
-    .unwrap();
-    for cap in add_edge_re.captures_iter(source) {
-        let src = cap
-            .get(1)
-            .or_else(|| cap.get(2))
-            .map(|m| normalize_lg_endpoint(m.as_str()))
-            .unwrap();
-        let dst = cap
-            .get(3)
-            .or_else(|| cap.get(4))
-            .map(|m| normalize_lg_endpoint(m.as_str()))
-            .unwrap();
-        if src != "START" && src != "END" {
-            nodes.insert(src.clone());
-        }
-        if dst != "START" && dst != "END" {
-            nodes.insert(dst.clone());
-        }
-        edges.push((src, dst));
-    }
-
-    // add_conditional_edges("src", router_fn, {"k": "target", "_unknown": END})
-    let cond_re = Regex::new(
-        r#"(?s)\.(?:add_conditional_edges|addConditionalEdges)\s*\(\s*['"]([A-Za-z0-9_.-]+)['"]\s*,\s*([A-Za-z0-9_.]+)(?:\s*,\s*\{([^}]*)\})?"#,
-    )
-    .unwrap();
-    let map_entry_re = Regex::new(
-        r#"['"]([A-Za-z0-9_.-]+)['"]\s*:\s*(?:['"]([A-Za-z0-9_.-]+)['"]|(END|__end__))"#,
-    )
-    .unwrap();
-    for cap in cond_re.captures_iter(source) {
-        let src = cap[1].to_string();
-        let router_fn = cap[2].to_string();
-        let mut targets = Vec::new();
-        let mut has_unknown = false;
-        if let Some(map_body) = cap.get(3) {
-            for entry in map_entry_re.captures_iter(map_body.as_str()) {
-                let key = &entry[1];
-                if key == "_unknown" || key == "default" || key == "fallback" {
-                    has_unknown = true;
-                }
-                let tgt = entry
-                    .get(2)
-                    .or_else(|| entry.get(3))
-                    .map(|m| normalize_lg_endpoint(m.as_str()))
-                    .unwrap();
-                if tgt != "END" {
-                    nodes.insert(tgt.clone());
-                }
-                targets.push(tgt);
-            }
-        }
-        cond_edges.push((src, router_fn, targets, has_unknown));
-    }
-
-    if nodes.is_empty() && edges.is_empty() {
+    let graph = parse_langgraph_source(source);
+    if graph.nodes.is_empty() && graph.edges.is_empty() {
         return None;
     }
 
     let mut ir = build_langgraph_petri_ir(
         source_name,
         framework,
-        &nodes,
-        &edges,
-        &cond_edges,
-        &commutative_keys,
-        &node_fn_map,
+        &graph.nodes,
+        &graph.edges,
+        &graph.cond_edges,
+        &graph.commutative_keys,
+        &graph.node_fn_map,
     );
 
-    // Default-deny on dynamic routing (`Command(goto=...)` without `Literal[...]` / `ends={...}`, or `Send(`)
+    check_dynamic_routing(source_name, source, spec, &mut ir);
+    attach_loop_bounds(source, spec, &mut ir);
+    mark_commutative_writes(&graph.commutative_keys, &mut ir);
+    extract_ts_return_writes(source, &graph.commutative_keys, &mut ir);
+    Some(ir)
+}
+
+fn validate_langgraph_syntax(source_name: &str, source: &str, framework: &str) {
+    let mut parser = tree_sitter::Parser::new();
+    let lang = select_langgraph_language(source_name, framework);
+    let _ = parser.set_language(&lang);
+    let _tree = parser.parse(source, None);
+}
+
+fn select_langgraph_language(source_name: &str, framework: &str) -> tree_sitter::Language {
+    if framework == "langgraph_ts" || source_name.ends_with(".ts") || source_name.ends_with(".tsx") {
+        return tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+    }
+    if source_name.ends_with(".js") {
+        return tree_sitter_javascript::LANGUAGE.into();
+    }
+    tree_sitter_python::LANGUAGE.into()
+}
+
+fn parse_langgraph_source(source: &str) -> ParsedLangGraph {
+    let mut graph = ParsedLangGraph {
+        commutative_keys: extract_commutative_keys(source),
+        ..ParsedLangGraph::default()
+    };
+    collect_add_nodes(source, &mut graph);
+    collect_entry_points(source, &mut graph);
+    collect_unconditional_edges(source, &mut graph);
+    collect_conditional_edges(source, &mut graph);
+    graph
+}
+
+fn extract_commutative_keys(source: &str) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let py_reducer_re = Regex::new(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Annotated\[[^\]]*(?:operator\.add|add_messages|add)",
+    )
+    .unwrap();
+    for cap in py_reducer_re.captures_iter(source) {
+        keys.insert(cap[1].to_string());
+    }
+    let ts_reducer_re =
+        Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Annotation<[^>]+>\s*\(\s*\{\s*reducer")
+            .unwrap();
+    for cap in ts_reducer_re.captures_iter(source) {
+        keys.insert(cap[1].to_string());
+    }
+    keys
+}
+
+fn collect_add_nodes(source: &str, graph: &mut ParsedLangGraph) {
+    let add_node_re = Regex::new(
+        r#"\.(?:add_node|addNode)\s*\(\s*['"]([A-Za-z0-9_.-]+)['"](?:\s*,\s*([A-Za-z0-9_.]+))?"#,
+    )
+    .unwrap();
+    for cap in add_node_re.captures_iter(source) {
+        let name = cap[1].to_string();
+        graph.nodes.insert(name.clone());
+        if let Some(fn_m) = cap.get(2) {
+            graph.node_fn_map.insert(name, fn_m.as_str().to_string());
+        }
+    }
+}
+
+fn collect_entry_points(source: &str, graph: &mut ParsedLangGraph) {
+    let entry_re =
+        Regex::new(r#"\.(?:set_entry_point|setEntryPoint)\s*\(\s*['"]([A-Za-z0-9_.-]+)['"]"#)
+            .unwrap();
+    for cap in entry_re.captures_iter(source) {
+        graph.edges.push(("START".to_string(), cap[1].to_string()));
+        graph.nodes.insert(cap[1].to_string());
+    }
+}
+
+fn collect_unconditional_edges(source: &str, graph: &mut ParsedLangGraph) {
+    let add_edge_re = Regex::new(
+        r#"\.(?:add_edge|addEdge)\s*\(\s*(?:['"]([A-Za-z0-9_.-]+)['"]|(START|END|__start__|__end__))\s*,\s*(?:['"]([A-Za-z0-9_.-]+)['"]|(START|END|__start__|__end__))\s*\)"#,
+    )
+    .unwrap();
+    for cap in add_edge_re.captures_iter(source) {
+        let src = extract_endpoint(&cap, 1, 2);
+        let dst = extract_endpoint(&cap, 3, 4);
+        insert_non_terminal_node(&mut graph.nodes, &src);
+        insert_non_terminal_node(&mut graph.nodes, &dst);
+        graph.edges.push((src, dst));
+    }
+}
+
+fn extract_endpoint(cap: &regex::Captures<'_>, quoted_idx: usize, const_idx: usize) -> String {
+    cap.get(quoted_idx)
+        .or_else(|| cap.get(const_idx))
+        .map(|m| normalize_lg_endpoint(m.as_str()))
+        .unwrap()
+}
+
+fn insert_non_terminal_node(nodes: &mut BTreeSet<String>, endpoint: &str) {
+    if endpoint != "START" && endpoint != "END" {
+        nodes.insert(endpoint.to_string());
+    }
+}
+
+fn collect_conditional_edges(source: &str, graph: &mut ParsedLangGraph) {
+    let cond_re = Regex::new(
+        r#"(?s)\.(?:add_conditional_edges|addConditionalEdges)\s*\(\s*['"]([A-Za-z0-9_.-]+)['"]\s*,\s*([A-Za-z0-9_.]+)(?:\s*,\s*\{([^}]*)\})?"#,
+    )
+    .unwrap();
+    for cap in cond_re.captures_iter(source) {
+        let src = cap[1].to_string();
+        let router_fn = cap[2].to_string();
+        let (targets, has_unknown) = cap
+            .get(3)
+            .map(|m| parse_conditional_map(m.as_str(), &mut graph.nodes))
+            .unwrap_or_default();
+        graph.cond_edges.push((src, router_fn, targets, has_unknown));
+    }
+}
+
+fn parse_conditional_map(map_body: &str, nodes: &mut BTreeSet<String>) -> (Vec<String>, bool) {
+    let map_entry_re = Regex::new(
+        r#"['"]([A-Za-z0-9_.-]+)['"]\s*:\s*(?:['"]([A-Za-z0-9_.-]+)['"]|(END|__end__))"#,
+    )
+    .unwrap();
+    let mut targets = Vec::new();
+    let mut has_unknown = false;
+    for entry in map_entry_re.captures_iter(map_body) {
+        has_unknown |= FALLBACK_ROUTE_NAMES.contains(&&entry[1]);
+        let tgt = extract_endpoint(&entry, 2, 3);
+        if tgt != "END" {
+            nodes.insert(tgt.clone());
+        }
+        targets.push(tgt);
+    }
+    (targets, has_unknown)
+}
+
+fn has_unannotated_dynamic_routing(source: &str) -> bool {
+    if source.contains("Send(") {
+        return true;
+    }
     let has_command_goto = source.contains("Command(") && source.contains("goto=");
-    let has_static_command_ends = source.contains("Command[Literal[") || source.contains("ends=");
-    let has_dynamic_send = source.contains("Send(");
-    if (has_command_goto && !has_static_command_ends) || has_dynamic_send {
-        let allowed = !spec.control_flow.allow_approximated_nodes.is_empty();
-        ir.push_taint("dynamic_routing");
-        if spec.control_flow.defaults.forbid_silent_approximation && !allowed {
-            ir.static_violations.push((
-                "forbid_silent_approximation".to_string(),
-                format!(
-                    "{source_name}: unannotated dynamic LangGraph routing (Command(goto=...) or Send(...)) without static Literal/ends declaration"
-                ),
-            ));
-        } else {
-            ir.push_unverified(format!(
-                "{source_name}: dynamic routing allowlisted via allow_approximated_nodes"
-            ));
-        }
-    }
+    let has_static_ends = source.contains("Command[Literal[") || source.contains("ends=");
+    has_command_goto && !has_static_ends
+}
 
-    // Extract loop recursion_limit if specified (`recursion_limit` or `max_iterations`)
+fn check_dynamic_routing(
+    source_name: &str,
+    source: &str,
+    spec: &InvariantSpec,
+    ir: &mut PetriNetIr,
+) {
+    if !has_unannotated_dynamic_routing(source) {
+        return;
+    }
+    let allowed = !spec.control_flow.allow_approximated_nodes.is_empty();
+    ir.push_taint("dynamic_routing");
+    if spec.control_flow.defaults.forbid_silent_approximation && !allowed {
+        ir.static_violations.push((
+            "forbid_silent_approximation".to_string(),
+            format!(
+                "{source_name}: unannotated dynamic LangGraph routing (Command(goto=...) or Send(...)) without static Literal/ends declaration"
+            ),
+        ));
+        return;
+    }
+    ir.push_unverified(format!(
+        "{source_name}: dynamic routing allowlisted via allow_approximated_nodes"
+    ));
+}
+
+fn attach_loop_bounds(source: &str, spec: &InvariantSpec, ir: &mut PetriNetIr) {
     let bound_re = Regex::new(r"(?:max_iterations|recursion_limit)\s*[:=]\s*(\d+)").unwrap();
-    if let Some(cap) = bound_re.captures(source) {
-        if let Ok(limit) = cap[1].parse::<u32>() {
-            for loop_spec in &spec.control_flow.loops {
-                let budget_place = format!("loop_budget_{}", sanitize_ident(&loop_spec.target));
-                ir.add_permit_place(budget_place.clone(), limit);
-                for t in &mut ir.transitions {
-                    if t.id == loop_spec.target || t.label == loop_spec.target {
-                        t.loop_target = Some(loop_spec.target.clone());
-                        if !t.inputs.iter().any(|(p, _)| p == &budget_place) {
-                            t.inputs.push((budget_place.clone(), 1));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Also attach loop_target label to matching nodes even when unbounded (so Z3 catches unbounded loops!)
+    let limit = bound_re
+        .captures(source)
+        .and_then(|cap| cap[1].parse::<u32>().ok());
     for loop_spec in &spec.control_flow.loops {
-        for t in &mut ir.transitions {
-            if t.id == loop_spec.target || t.label == loop_spec.target {
-                t.loop_target = Some(loop_spec.target.clone());
-            }
+        attach_loop_target(&loop_spec.target, limit, ir);
+    }
+}
+
+fn attach_loop_target(target: &str, limit: Option<u32>, ir: &mut PetriNetIr) {
+    let budget_place = limit.map(|bound| {
+        let place = format!("loop_budget_{}", sanitize_ident(target));
+        ir.add_permit_place(place.clone(), bound);
+        place
+    });
+    for t in &mut ir.transitions {
+        if t.id != target && t.label != target {
+            continue;
+        }
+        t.loop_target = Some(target.to_string());
+        if let Some(place) = &budget_place {
+            add_input_if_missing(t, place);
         }
     }
+}
 
-    // Mark commutative state keys on transitions
+fn add_input_if_missing(transition: &mut Transition, place: &str) {
+    if !transition.inputs.iter().any(|(p, _)| p == place) {
+        transition.inputs.push((place.to_string(), 1));
+    }
+}
+
+fn mark_commutative_writes(commutative_keys: &BTreeSet<String>, ir: &mut PetriNetIr) {
     for t in &mut ir.transitions {
         for sw in &mut t.state_writes {
             if commutative_keys.contains(&sw.key) {
@@ -327,50 +365,69 @@ pub fn extract_langgraph_source(
             }
         }
     }
+}
 
-    // Detect per-node state writes from function bodies in same file (including TS)
+fn extract_ts_return_writes(
+    source: &str,
+    commutative_keys: &BTreeSet<String>,
+    ir: &mut PetriNetIr,
+) {
     let ts_return_re = Regex::new(
         r"(?s)(?:async\s+)?(?:function\s+([A-Za-z_][A-Za-z0-9_]*)|const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)[^{]*\{([^}]*)\}",
     )
     .unwrap();
-    let ts_key_re = Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:").unwrap();
     for cap in ts_return_re.captures_iter(source) {
         let fname = cap
             .get(1)
             .or_else(|| cap.get(2))
             .map(|m| m.as_str())
             .unwrap_or("");
-        let body = &cap[3];
-        if let Some(ret_pos) = body.find("return") {
-            let after = &body[ret_pos..];
-            if let Some(brace) = after.find('{') {
-                for kcap in ts_key_re.captures_iter(&after[brace..]) {
-                    let key = kcap[1].to_string();
-                    let comm = commutative_keys.contains(&key);
-                    for t in &mut ir.transitions {
-                        if t.id == fname || t.label == fname {
-                            if !t.state_writes.iter().any(|w| w.key == key) {
-                                t.state_writes.push(StateWrite {
-                                    key: key.clone(),
-                                    commutative_reducer: comm,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+        record_ts_fn_writes(fname, &cap[3], commutative_keys, ir);
+    }
+}
+
+fn record_ts_fn_writes(
+    fname: &str,
+    body: &str,
+    commutative_keys: &BTreeSet<String>,
+    ir: &mut PetriNetIr,
+) {
+    let Some(ret_pos) = body.find("return") else {
+        return;
+    };
+    let after = &body[ret_pos..];
+    let Some(brace) = after.find('{') else {
+        return;
+    };
+    let ts_key_re = Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:").unwrap();
+    for kcap in ts_key_re.captures_iter(&after[brace..]) {
+        let key = &kcap[1];
+        let comm = commutative_keys.contains(key);
+        apply_write_to_matching_transitions(fname, key, comm, ir);
+    }
+}
+
+fn apply_write_to_matching_transitions(
+    fname: &str,
+    key: &str,
+    commutative_reducer: bool,
+    ir: &mut PetriNetIr,
+) {
+    for t in &mut ir.transitions {
+        if t.id == fname || t.label == fname {
+            add_state_write(t, key, commutative_reducer);
         }
     }
-
-    Some(ir)
 }
 
 fn normalize_lg_endpoint(raw: &str) -> String {
-    match raw {
-        "START" | "__start__" => "START".to_string(),
-        "END" | "__end__" => "END".to_string(),
-        other => other.to_string(),
+    if matches!(raw, "START" | "__start__") {
+        return "START".to_string();
     }
+    if matches!(raw, "END" | "__end__") {
+        return "END".to_string();
+    }
+    raw.to_string()
 }
 
 fn build_langgraph_petri_ir(
@@ -378,7 +435,7 @@ fn build_langgraph_petri_ir(
     framework: &str,
     nodes: &BTreeSet<String>,
     edges: &[(String, String)],
-    cond_edges: &[(String, String, Vec<String>, bool)],
+    cond_edges: &[ConditionalEdge],
     commutative_keys: &BTreeSet<String>,
     node_fn_map: &BTreeMap<String, String>,
 ) -> PetriNetIr {
@@ -387,154 +444,162 @@ fn build_langgraph_petri_ir(
     ir.add_place("START", 1);
     ir.add_terminal_place("END");
 
-    // Group outgoing unconditional edges by source to model parallel fan-outs cleanly!
+    let (outgoing, incoming) = build_edge_maps(edges);
+    wire_start_transition(&outgoing, &mut ir);
+
+    for node in nodes {
+        let inputs = build_node_inputs(node, edges, cond_edges, &incoming);
+        let outputs = build_node_outputs(node, cond_edges, &outgoing, &incoming);
+        let label = node_fn_map
+            .get(node)
+            .cloned()
+            .unwrap_or_else(|| node.clone());
+        let mut tr = simple_transition(node.clone(), label, inputs, outputs);
+        tr.tool = Some(node.clone());
+        ir.add_transition(tr);
+    }
+
+    wire_conditional_edges(cond_edges, &mut ir);
+    let _ = commutative_keys;
+    ir
+}
+
+fn build_edge_maps(
+    edges: &[(String, String)],
+) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) {
     let mut outgoing: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut incoming: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (src, dst) in edges {
         outgoing.entry(src.clone()).or_default().push(dst.clone());
         incoming.entry(dst.clone()).or_default().push(src.clone());
     }
+    (outgoing, incoming)
+}
 
-    // If START has multiple outgoing edges, create a fan_out transition
-    if let Some(start_targets) = outgoing.get("START") {
-        if start_targets.len() == 1 {
-            // Rename or connect START -> ready_<target>
-            ir.add_transition(Transition {
-                id: "__start__".into(),
-                label: "__start__".into(),
-                inputs: vec![("START".into(), 1)],
-                outputs: vec![(format!("ready_{}", sanitize_ident(&start_targets[0])), 1)],
-                inhibitors: vec![],
-                tool: None,
-                loop_target: None,
-                state_writes: vec![],
-                is_unknown_route: false,
-                is_assumed_guard: false,
-                assumed_note: None,
-            });
-        } else if start_targets.len() > 1 {
-            let outs = start_targets
-                .iter()
-                .map(|t| (format!("ready_{}", sanitize_ident(t)), 1))
-                .collect();
-            ir.add_transition(Transition {
-                id: "__start_fan_out__".into(),
-                label: "__start_fan_out__".into(),
-                inputs: vec![("START".into(), 1)],
-                outputs: outs,
-                inhibitors: vec![],
-                tool: None,
-                loop_target: None,
-                state_writes: vec![],
-                is_unknown_route: false,
-                is_assumed_guard: false,
-                assumed_note: None,
-            });
-        }
+fn wire_start_transition(outgoing: &BTreeMap<String, Vec<String>>, ir: &mut PetriNetIr) {
+    let Some(start_targets) = outgoing.get("START") else {
+        return;
+    };
+    if start_targets.is_empty() {
+        return;
     }
+    let id = if start_targets.len() == 1 {
+        "__start__"
+    } else {
+        "__start_fan_out__"
+    };
+    let outputs = start_targets
+        .iter()
+        .map(|t| (format!("ready_{}", sanitize_ident(t)), 1))
+        .collect();
+    ir.add_transition(simple_transition(
+        id,
+        id,
+        vec![("START".into(), 1)],
+        outputs,
+    ));
+}
 
-    // Create per-node transitions
-    for node in nodes {
-        let ready_p = format!("ready_{}", sanitize_ident(node));
-        let done_p = format!("done_{}", sanitize_ident(node));
-
-        // If node has > 1 unconditional predecessors from a parallel fan-out, require all incoming edge tokens (join)!
-        let mut inputs = Vec::new();
-        let preds = incoming.get(node).cloned().unwrap_or_default();
-        let non_start_preds: Vec<&String> = preds.iter().filter(|p| *p != "START").collect();
-        let is_in_cycle = cond_edges
-            .iter()
-            .any(|(_, _, tgts, _)| tgts.contains(node))
-            || edges.iter().any(|(s, d)| d == node && edges.iter().any(|(s2, d2)| s2 == node && d2 == s));
-
-        if non_start_preds.len() > 1 && !is_in_cycle {
-            for p in &non_start_preds {
-                inputs.push((
-                    format!("edge_{}_{}", sanitize_ident(p), sanitize_ident(node)),
-                    1,
-                ));
-            }
-        } else {
-            inputs.push((ready_p.clone(), 1));
-        }
-
-        // Determine outputs of this node
-        let mut outputs = Vec::new();
-        let has_cond = cond_edges.iter().any(|(s, _, _, _)| s == node);
-        if has_cond {
-            outputs.push((done_p.clone(), 1));
-        } else if let Some(succs) = outgoing.get(node) {
-            for succ in succs {
-                if succ == "END" {
-                    outputs.push(("END".to_string(), 1));
-                } else {
-                    let succ_preds = incoming.get(succ).map(|v| v.len()).unwrap_or(0);
-                    let succ_in_cycle = cond_edges
-                        .iter()
-                        .any(|(_, _, tgts, _)| tgts.contains(succ));
-                    if succ_preds > 1 && !succ_in_cycle {
-                        outputs.push((
-                            format!("edge_{}_{}", sanitize_ident(node), sanitize_ident(succ)),
-                            1,
-                        ));
-                    } else {
-                        outputs.push((format!("ready_{}", sanitize_ident(succ)), 1));
-                    }
-                }
-            }
-        } else {
-            outputs.push(("END".to_string(), 1));
-        }
-
-        let label = node_fn_map
-            .get(node)
-            .cloned()
-            .unwrap_or_else(|| node.clone());
-        ir.add_transition(Transition {
-            id: node.clone(),
-            label,
-            inputs,
-            outputs,
-            inhibitors: vec![],
-            tool: Some(node.clone()),
-            loop_target: None,
-            state_writes: vec![],
-            is_unknown_route: false,
-            is_assumed_guard: false,
-            assumed_note: None,
-        });
+fn build_node_inputs(
+    node: &str,
+    edges: &[(String, String)],
+    cond_edges: &[ConditionalEdge],
+    incoming: &BTreeMap<String, Vec<String>>,
+) -> Vec<(String, u32)> {
+    let non_start_preds: Vec<&String> = incoming
+        .get(node)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.as_str() != "START")
+        .collect();
+    if non_start_preds.len() > 1 && !is_node_in_cycle(node, edges, cond_edges) {
+        return non_start_preds
+            .into_iter()
+            .map(|p| (format!("edge_{}_{}", sanitize_ident(p), sanitize_ident(node)), 1))
+            .collect();
     }
+    vec![(format!("ready_{}", sanitize_ident(node)), 1)]
+}
 
-    // Wire conditional edges as unconstrained XOR free choices from `done_<src>`
+fn is_node_in_cycle(
+    node: &str,
+    edges: &[(String, String)],
+    cond_edges: &[ConditionalEdge],
+) -> bool {
+    let in_cond = cond_edges
+        .iter()
+        .any(|(_, _, tgts, _)| tgts.iter().any(|t| t == node));
+    if in_cond {
+        return true;
+    }
+    edges
+        .iter()
+        .any(|(s, d)| d == node && edges.iter().any(|(s2, d2)| s2 == node && d2 == s))
+}
+
+fn build_node_outputs(
+    node: &str,
+    cond_edges: &[ConditionalEdge],
+    outgoing: &BTreeMap<String, Vec<String>>,
+    incoming: &BTreeMap<String, Vec<String>>,
+) -> Vec<(String, u32)> {
+    if cond_edges.iter().any(|(s, _, _, _)| s == node) {
+        return vec![(format!("done_{}", sanitize_ident(node)), 1)];
+    }
+    let Some(succs) = outgoing.get(node) else {
+        return vec![("END".to_string(), 1)];
+    };
+    succs
+        .iter()
+        .map(|succ| (edge_output_place(node, succ, cond_edges, incoming), 1))
+        .collect()
+}
+
+fn edge_output_place(
+    node: &str,
+    succ: &str,
+    cond_edges: &[ConditionalEdge],
+    incoming: &BTreeMap<String, Vec<String>>,
+) -> String {
+    if succ == "END" {
+        return "END".to_string();
+    }
+    let succ_preds = incoming.get(succ).map_or(0, Vec::len);
+    let succ_in_cycle = cond_edges
+        .iter()
+        .any(|(_, _, tgts, _)| tgts.iter().any(|t| t == succ));
+    if succ_preds > 1 && !succ_in_cycle {
+        return format!("edge_{}_{}", sanitize_ident(node), sanitize_ident(succ));
+    }
+    format!("ready_{}", sanitize_ident(succ))
+}
+
+fn wire_conditional_edges(cond_edges: &[ConditionalEdge], ir: &mut PetriNetIr) {
     for (src, router_fn, targets, has_unknown) in cond_edges {
-        let done_p = format!("done_{}", sanitize_ident(src));
         ir.routers.push(RouterNode {
             name: router_fn.clone(),
             routes: targets.clone(),
             has_unknown_fallback: *has_unknown,
         });
-        for (idx, tgt) in targets.iter().enumerate() {
-            let out_p = if tgt == "END" {
-                "END".to_string()
-            } else {
-                format!("ready_{}", sanitize_ident(tgt))
-            };
-            ir.add_transition(Transition {
-                id: format!("route_{}_{}_{}", sanitize_ident(src), sanitize_ident(tgt), idx),
-                label: format!("{router_fn}->{tgt}"),
-                inputs: vec![(done_p.clone(), 1)],
-                outputs: vec![(out_p, 1)],
-                inhibitors: vec![],
-                tool: None,
-                loop_target: None,
-                state_writes: vec![],
-                is_unknown_route: false,
-                is_assumed_guard: false,
-                assumed_note: None,
-            });
-        }
+        wire_router_branches(src, router_fn, targets, ir);
     }
+}
 
-    let _ = commutative_keys;
-    ir
+fn wire_router_branches(src: &str, router_fn: &str, targets: &[String], ir: &mut PetriNetIr) {
+    let done_p = format!("done_{}", sanitize_ident(src));
+    for (idx, tgt) in targets.iter().enumerate() {
+        let out_p = if tgt == "END" {
+            "END".to_string()
+        } else {
+            format!("ready_{}", sanitize_ident(tgt))
+        };
+        let id = format!("route_{}_{}_{}", sanitize_ident(src), sanitize_ident(tgt), idx);
+        let label = format!("{router_fn}->{tgt}");
+        ir.add_transition(simple_transition(
+            id,
+            label,
+            vec![(done_p.clone(), 1)],
+            vec![(out_p, 1)],
+        ));
+    }
 }

@@ -62,6 +62,74 @@ const IGNORED_DIRS: &[&str] = &[
     "bazel-testlogs",
 ];
 
+const IGNORED_SUFFIXES: &[&str] = &[
+    ".min.js",
+    ".min.css",
+    ".pb.go",
+    "_pb2.py",
+    ".generated.ts",
+    ".g.dart",
+];
+
+const EXTENSION_LANGUAGES: &[(&str, Language)] = &[
+    ("py", Language::Python),
+    ("pyi", Language::Python),
+    ("ts", Language::TypeScript),
+    ("tsx", Language::TypeScript),
+    ("mts", Language::TypeScript),
+    ("cts", Language::TypeScript),
+    ("js", Language::JavaScript),
+    ("jsx", Language::JavaScript),
+    ("mjs", Language::JavaScript),
+    ("cjs", Language::JavaScript),
+    ("java", Language::Java),
+    ("kt", Language::Kotlin),
+    ("kts", Language::Kotlin),
+    ("go", Language::Go),
+    ("rs", Language::Rust),
+    ("c", Language::Cpp),
+    ("cc", Language::Cpp),
+    ("cpp", Language::Cpp),
+    ("cxx", Language::Cpp),
+    ("h", Language::Cpp),
+    ("hh", Language::Cpp),
+    ("hpp", Language::Cpp),
+    ("hxx", Language::Cpp),
+    ("tf", Language::Hcl),
+    ("tfvars", Language::Hcl),
+    ("hcl", Language::Hcl),
+];
+
+const TEST_PATH_PREFIXES: &[&str] = &["tests/", "test/"];
+
+const TEST_PATH_SEGMENTS: &[&str] = &[
+    "/tests/",
+    "/test/",
+    "/__tests__/",
+    "/testdata/",
+    "/spec/",
+];
+
+const TEST_FILE_SUFFIXES: &[&str] = &[
+    "_test.py",
+    "_test.go",
+    "_test.rs",
+    "_test.cpp",
+    "_test.cc",
+    ".test.ts",
+    ".test.tsx",
+    ".test.js",
+    ".test.jsx",
+    ".spec.ts",
+    ".spec.tsx",
+    ".spec.js",
+    ".spec.jsx",
+    "test.java",
+    "tests.java",
+    "test.kt",
+    "tests.kt",
+];
+
 /// Stage 1: Discovers files under `repo_root` respecting `ScopeConfig`.
 /// Prefers `git ls-files` (cached + untracked non-ignored) and falls back to `walkdir` if not a git repo.
 pub fn discover_files(repo_root: &Path, scope: &ScopeConfig) -> Vec<DiscoveredFile> {
@@ -77,13 +145,7 @@ pub fn discover_files(repo_root: &Path, scope: &ScopeConfig) -> Vec<DiscoveredFi
         if rel_posix.is_empty() || !seen.insert(rel_posix.clone()) {
             continue;
         }
-        if is_ignored_path(&rel_posix) {
-            continue;
-        }
-        if !scope.include_globs.is_empty() && !include_set.is_match(&rel_posix) {
-            continue;
-        }
-        if !scope.exclude_globs.is_empty() && exclude_set.is_match(&rel_posix) {
+        if !should_include_path(&rel_posix, scope, &include_set, &exclude_set) {
             continue;
         }
 
@@ -104,6 +166,24 @@ pub fn discover_files(repo_root: &Path, scope: &ScopeConfig) -> Vec<DiscoveredFi
 
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     out
+}
+
+fn should_include_path(
+    rel_posix: &str,
+    scope: &ScopeConfig,
+    include_set: &GlobSet,
+    exclude_set: &GlobSet,
+) -> bool {
+    if is_ignored_path(rel_posix) {
+        return false;
+    }
+    if !scope.include_globs.is_empty() && !include_set.is_match(rel_posix) {
+        return false;
+    }
+    if !scope.exclude_globs.is_empty() && exclude_set.is_match(rel_posix) {
+        return false;
+    }
+    true
 }
 
 fn git_ls_files(repo_root: &Path) -> Option<Vec<String>> {
@@ -164,19 +244,16 @@ fn walkdir_files(repo_root: &Path) -> Vec<String> {
     files
 }
 
+fn is_ignored_segment(segment: &str) -> bool {
+    IGNORED_DIRS.contains(&segment) || segment.starts_with("bazel-")
+}
+
 fn is_ignored_path(rel_posix: &str) -> bool {
-    for segment in rel_posix.split('/') {
-        if IGNORED_DIRS.contains(&segment) || segment.starts_with("bazel-") {
-            return true;
-        }
+    if rel_posix.split('/').any(is_ignored_segment) {
+        return true;
     }
     let lower = rel_posix.to_ascii_lowercase();
-    lower.ends_with(".min.js")
-        || lower.ends_with(".min.css")
-        || lower.ends_with(".pb.go")
-        || lower.ends_with("_pb2.py")
-        || lower.ends_with(".generated.ts")
-        || lower.ends_with(".g.dart")
+    IGNORED_SUFFIXES.iter().any(|&s| lower.ends_with(s))
 }
 
 pub fn classify_language(rel_path: &str) -> Language {
@@ -185,92 +262,66 @@ pub fn classify_language(rel_path: &str) -> Language {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    match ext.as_str() {
-        "py" | "pyi" => Language::Python,
-        "ts" | "tsx" | "mts" | "cts" => Language::TypeScript,
-        "js" | "jsx" | "mjs" | "cjs" => Language::JavaScript,
-        "java" => Language::Java,
-        "kt" | "kts" => Language::Kotlin,
-        "go" => Language::Go,
-        "rs" => Language::Rust,
-        "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" => Language::Cpp,
-        "tf" | "tfvars" | "hcl" => Language::Hcl,
-        _ => Language::Other,
-    }
+    EXTENSION_LANGUAGES
+        .iter()
+        .find(|&&(candidate, _)| candidate == ext.as_str())
+        .map_or(Language::Other, |&(_, lang)| lang)
 }
 
 pub fn is_test_file(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
+    if TEST_PATH_PREFIXES.iter().any(|&p| lower.starts_with(p))
+        || TEST_PATH_SEGMENTS.iter().any(|&s| lower.contains(s))
+    {
+        return true;
+    }
     let file_name = Path::new(&lower)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-
-    if lower.starts_with("tests/")
-        || lower.starts_with("test/")
-        || lower.contains("/tests/")
-        || lower.contains("/test/")
-        || lower.contains("/__tests__/")
-        || lower.contains("/testdata/")
-        || lower.contains("/spec/")
-    {
-        return true;
-    }
-
     file_name.starts_with("test_")
-        || file_name.ends_with("_test.py")
-        || file_name.ends_with("_test.go")
-        || file_name.ends_with("_test.rs")
-        || file_name.ends_with("_test.cpp")
-        || file_name.ends_with("_test.cc")
-        || file_name.ends_with(".test.ts")
-        || file_name.ends_with(".test.tsx")
-        || file_name.ends_with(".test.js")
-        || file_name.ends_with(".test.jsx")
-        || file_name.ends_with(".spec.ts")
-        || file_name.ends_with(".spec.tsx")
-        || file_name.ends_with(".spec.js")
-        || file_name.ends_with(".spec.jsx")
-        || file_name.ends_with("test.java")
-        || file_name.ends_with("tests.java")
-        || file_name.ends_with("test.kt")
-        || file_name.ends_with("tests.kt")
+        || TEST_FILE_SUFFIXES.iter().any(|&s| file_name.ends_with(s))
+}
+
+fn git_info_exclude_path(repo_root: &Path) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--git-path", "info/exclude"])
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw_path.is_empty() {
+        return None;
+    }
+    let path = Path::new(&raw_path);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        Some(repo_root.join(path))
+    }
+}
+
+fn exclude_has_codehealth(contents: &str) -> bool {
+    contents
+        .lines()
+        .any(|l| matches!(l.trim(), ".codehealth/" | ".codehealth" | "/.codehealth/"))
 }
 
 /// Worktree-safe helper that ensures `.codehealth/` is listed in the repo's `info/exclude`.
 /// Returns `Ok(true)` if `.codehealth/` was added, `Ok(false)` if already present or not a git repo.
 pub fn ensure_git_info_exclude(repo_root: &Path) -> Result<bool> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--git-path", "info/exclude"])
-        .current_dir(repo_root)
-        .output();
-    let Ok(output) = output else {
+    let Some(exclude_path) = git_info_exclude_path(repo_root) else {
         return Ok(false);
     };
-    if !output.status.success() {
-        return Ok(false);
-    }
-
-    let raw_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if raw_path.is_empty() {
-        return Ok(false);
-    }
-    let exclude_path = if Path::new(&raw_path).is_absolute() {
-        PathBuf::from(&raw_path)
-    } else {
-        repo_root.join(&raw_path)
-    };
-
     if let Some(parent) = exclude_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-
     let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
-    let already_present = existing
-        .lines()
-        .any(|l| matches!(l.trim(), ".codehealth/" | ".codehealth" | "/.codehealth/"));
-    if already_present {
+    if exclude_has_codehealth(&existing) {
         return Ok(false);
     }
 
@@ -286,29 +337,11 @@ pub fn ensure_git_info_exclude(repo_root: &Path) -> Result<bool> {
 
 /// Checks whether `.codehealth/` is present in `git rev-parse --git-path info/exclude`.
 pub fn is_git_info_exclude_configured(repo_root: &Path) -> bool {
-    let Ok(output) = Command::new("git")
-        .args(["rev-parse", "--git-path", "info/exclude"])
-        .current_dir(repo_root)
-        .output()
-    else {
+    let Some(exclude_path) = git_info_exclude_path(repo_root) else {
         return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    let raw_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if raw_path.is_empty() {
-        return false;
-    }
-    let exclude_path = if Path::new(&raw_path).is_absolute() {
-        PathBuf::from(&raw_path)
-    } else {
-        repo_root.join(&raw_path)
     };
     let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
-    existing
-        .lines()
-        .any(|l| matches!(l.trim(), ".codehealth/" | ".codehealth" | "/.codehealth/"))
+    exclude_has_codehealth(&existing)
 }
 
 fn build_globset(patterns: &[String]) -> GlobSet {

@@ -48,17 +48,75 @@ struct CommitFileStat {
     is_rename: bool,
 }
 
-/// Returns the current `HEAD` commit SHA, or `None` if not a git repo or no commits exist.
-pub fn git_head_sha(repo_root: &Path) -> Option<String> {
+const AI_MESSAGE_PHRASES: &[&str] = &["generated with ", "ai-generated"];
+
+const AI_COAUTHOR_TOKENS: &[&str] = &[
+    "claude",
+    "gemini",
+    "copilot",
+    "codex",
+    "cursor",
+    "openai",
+    "anthropic",
+    "[bot]",
+];
+
+const LOCKFILE_NAMES: &[&str] = &[
+    "Cargo.lock",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "uv.lock",
+    "poetry.lock",
+    "requirements_lock.txt",
+    "go.sum",
+    "Gemfile.lock",
+];
+
+#[derive(Default)]
+struct CommitWindowStats {
+    total_added: usize,
+    total_moved: usize,
+    churn_14d_lines: usize,
+    file_commits: HashMap<String, usize>,
+    pair_cochanges: HashMap<(String, String), usize>,
+    author_counts: HashMap<String, usize>,
+    ai_commits: usize,
+    prod_change_sizes: Vec<usize>,
+    prod_commits_with_tests: usize,
+    prod_commits_total: usize,
+}
+
+#[derive(Default)]
+struct CommitTouchSummary {
+    prod_loc: usize,
+    touched_prod: bool,
+    touched_test: bool,
+    prod_files: Vec<String>,
+}
+
+struct HotspotSummary {
+    red_count: usize,
+    red_sloc: usize,
+    hotspots: Vec<HotspotEntry>,
+}
+
+fn run_git_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
-        .args(["rev-parse", "HEAD"])
+        .args(args)
         .current_dir(repo_root)
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Returns the current `HEAD` commit SHA, or `None` if not a git repo or no commits exist.
+pub fn git_head_sha(repo_root: &Path) -> Option<String> {
+    let stdout = run_git_stdout(repo_root, &["rev-parse", "HEAD"])?;
+    let sha = stdout.trim().to_string();
     if sha.is_empty() { None } else { Some(sha) }
 }
 
@@ -87,129 +145,168 @@ pub fn mine_git_history(
 
     let commits_90d = parse_90d_commits(repo_root);
     let contributors = extract_full_history_contributors(repo_root, identity_cfg);
-
     let mut result = GitMiningResult {
         contributors,
         head_sha,
         ..Default::default()
     };
-
     if commits_90d.is_empty() {
         return result;
     }
 
-    let now = Utc::now();
-    let cutoff_14d = now - Duration::days(14);
+    let cutoff_14d = Utc::now() - Duration::days(14);
+    let stats = accumulate_commits(&commits_90d, cutoff_14d);
+    populate_mining_metrics(&mut result, stats, commits_90d.len(), analyses);
+    result
+}
+
+fn accumulate_commits(commits: &[ParsedCommit], cutoff_14d: DateTime<Utc>) -> CommitWindowStats {
+    let mut stats = CommitWindowStats::default();
+    for commit in commits {
+        record_commit(&mut stats, commit, cutoff_14d);
+    }
+    stats
+}
+
+fn record_commit(stats: &mut CommitWindowStats, commit: &ParsedCommit, cutoff_14d: DateTime<Utc>) {
+    *stats
+        .author_counts
+        .entry(commit.author_email.clone())
+        .or_insert(0) += 1;
+    if is_ai_authored_message(&commit.message) {
+        stats.ai_commits += 1;
+    }
+
+    let is_recent = commit.timestamp >= cutoff_14d;
+    let mut touch = CommitTouchSummary::default();
+    for file in &commit.files {
+        record_commit_file(stats, &mut touch, file, is_recent);
+    }
+
+    if touch.touched_prod {
+        stats.prod_commits_total += 1;
+        stats.prod_change_sizes.push(touch.prod_loc);
+        if touch.touched_test {
+            stats.prod_commits_with_tests += 1;
+        }
+    }
+    record_cochange_pairs(&mut stats.pair_cochanges, touch.prod_files);
+}
+
+fn record_commit_file(
+    stats: &mut CommitWindowStats,
+    touch: &mut CommitTouchSummary,
+    file: &CommitFileStat,
+    is_recent: bool,
+) {
+    stats.total_added += file.added;
+    stats.total_moved += estimate_moved_lines(file);
+    if is_recent {
+        stats.churn_14d_lines += file.added + file.deleted;
+    }
+    if is_lockfile(&file.path) {
+        return;
+    }
+    if is_test_file(&file.path) {
+        touch.touched_test = true;
+        return;
+    }
+    touch.touched_prod = true;
+    touch.prod_loc += file.added + file.deleted;
+    *stats.file_commits.entry(file.path.clone()).or_insert(0) += 1;
+    touch.prod_files.push(file.path.clone());
+}
+
+fn estimate_moved_lines(file: &CommitFileStat) -> usize {
+    if file.is_rename {
+        return file.added.max(1);
+    }
+    if file.deleted > 0 && file.added > 0 {
+        // Approximate refactored/moved lines within the file
+        return file.added.min(file.deleted) / 2;
+    }
+    0
+}
+
+// Temporal coupling pairs (cap per-commit file set at 30 to skip giant repo-wide reformats)
+fn record_cochange_pairs(
+    pair_cochanges: &mut HashMap<(String, String), usize>,
+    mut files: Vec<String>,
+) {
+    if files.len() < 2 || files.len() > 30 {
+        return;
+    }
+    files.sort();
+    files.dedup();
+    for (i, left) in files.iter().enumerate() {
+        for right in &files[i + 1..] {
+            let pair = (left.clone(), right.clone());
+            *pair_cochanges.entry(pair).or_insert(0) += 1;
+        }
+    }
+}
+
+fn populate_mining_metrics(
+    result: &mut GitMiningResult,
+    stats: CommitWindowStats,
+    n_commits: usize,
+    analyses: &[FileAnalysis],
+) {
     let total_sloc: usize = analyses.iter().filter(|a| !a.is_test).map(|a| a.sloc).sum();
+    result.move_to_add_ratio = if stats.total_added == 0 {
+        0.0
+    } else {
+        (stats.total_moved as f64 / stats.total_added as f64).max(0.0)
+    };
+    result.short_term_churn_14d_pct = clamped_pct(stats.churn_14d_lines, total_sloc);
+    result.ai_authored_commit_pct = clamped_pct(stats.ai_commits, n_commits);
+
+    let hotspot_summary = compute_hotspots(&stats.file_commits, analyses);
+    result.red_hotspot_count = hotspot_summary.red_count;
+    result.red_hotspot_sloc_pct = clamped_pct(hotspot_summary.red_sloc, total_sloc);
+    result.hotspots = hotspot_summary.hotspots;
+
+    result.temporal_coupling_pct =
+        compute_temporal_coupling_pct(&stats.pair_cochanges, &stats.file_commits);
+    let (p50, large_pct) = compute_change_size_stats(stats.prod_change_sizes);
+    result.p50_change_size_loc = p50;
+    result.large_change_pct = large_pct;
+    result.test_cochange_pct =
+        clamped_pct(stats.prod_commits_with_tests, stats.prod_commits_total);
+    let top1 = stats.author_counts.values().copied().max().unwrap_or(0);
+    result.top1_author_share_90d_pct = clamped_pct(top1, n_commits);
+}
+
+fn clamped_pct(num: usize, denom: usize) -> f64 {
+    if denom == 0 {
+        return 0.0;
+    }
+    ((num as f64 / denom as f64) * 100.0).clamp(0.0, 100.0)
+}
+
+// M6: Red Hotspots (high commit frequency * high cognitive complexity)
+fn compute_hotspots(
+    file_commits: &HashMap<String, usize>,
+    analyses: &[FileAnalysis],
+) -> HotspotSummary {
     let analysis_by_path: HashMap<&str, &FileAnalysis> =
         analyses.iter().map(|a| (a.path.as_str(), a)).collect();
-
-    let mut total_added = 0usize;
-    let mut total_moved = 0usize;
-    let mut churn_14d_lines = 0usize;
-    let mut file_commits: HashMap<String, usize> = HashMap::new();
-    let mut pair_cochanges: HashMap<(String, String), usize> = HashMap::new();
-    let mut author_counts: HashMap<String, usize> = HashMap::new();
-    let mut ai_commits = 0usize;
-    let mut prod_change_sizes: Vec<usize> = Vec::new();
-    let mut prod_commits_with_tests = 0usize;
-    let mut prod_commits_total = 0usize;
-
-    for c in &commits_90d {
-        *author_counts.entry(c.author_email.clone()).or_insert(0) += 1;
-        if is_ai_authored_message(&c.message) {
-            ai_commits += 1;
-        }
-
-        let mut commit_prod_loc = 0usize;
-        let mut touched_prod = false;
-        let mut touched_test = false;
-        let mut commit_prod_files: Vec<String> = Vec::new();
-
-        for f in &c.files {
-            total_added += f.added;
-            if f.is_rename {
-                total_moved += f.added.max(1);
-            } else if f.deleted > 0 && f.added > 0 {
-                // Approximate refactored/moved lines within the file
-                total_moved += f.added.min(f.deleted) / 2;
-            }
-
-            if c.timestamp >= cutoff_14d {
-                churn_14d_lines += f.added + f.deleted;
-            }
-
-            if is_lockfile(&f.path) {
-                continue;
-            }
-
-            if is_test_file(&f.path) {
-                touched_test = true;
-            } else {
-                touched_prod = true;
-                commit_prod_loc += f.added + f.deleted;
-                *file_commits.entry(f.path.clone()).or_insert(0) += 1;
-                commit_prod_files.push(f.path.clone());
-            }
-        }
-
-        if touched_prod {
-            prod_commits_total += 1;
-            prod_change_sizes.push(commit_prod_loc);
-            if touched_test {
-                prod_commits_with_tests += 1;
-            }
-        }
-
-        // Temporal coupling pairs (cap per-commit file set at 30 to skip giant repo-wide reformats)
-        if commit_prod_files.len() >= 2 && commit_prod_files.len() <= 30 {
-            commit_prod_files.sort();
-            commit_prod_files.dedup();
-            for i in 0..commit_prod_files.len() {
-                for j in (i + 1)..commit_prod_files.len() {
-                    let pair = (commit_prod_files[i].clone(), commit_prod_files[j].clone());
-                    *pair_cochanges.entry(pair).or_insert(0) += 1;
-                }
-            }
-        }
-    }
-
-    let n_commits = commits_90d.len();
-    result.move_to_add_ratio = if total_added == 0 {
-        0.0
-    } else {
-        (total_moved as f64 / total_added as f64).max(0.0)
-    };
-    result.short_term_churn_14d_pct = if total_sloc == 0 {
-        0.0
-    } else {
-        ((churn_14d_lines as f64 / total_sloc as f64) * 100.0).clamp(0.0, 100.0)
-    };
-    result.ai_authored_commit_pct =
-        ((ai_commits as f64 / n_commits as f64) * 100.0).clamp(0.0, 100.0);
-
-    // M6: Red Hotspots (high commit frequency * high cognitive complexity)
-    let mut hotspots: Vec<HotspotEntry> = Vec::new();
+    let mut hotspots = Vec::new();
     let mut red_sloc = 0usize;
     let mut red_count = 0usize;
-    for (path, commits) in &file_commits {
-        if let Some(a) = analysis_by_path.get(path.as_str()) {
-            let max_ccog = a.functions.iter().map(|f| f.ccog).max().unwrap_or(0);
-            let score = (*commits as f64) * (1.0 + max_ccog as f64) * ((a.sloc as f64).ln_1p());
-            let is_red = *commits >= 3 && max_ccog >= 15;
-            if is_red {
-                red_count += 1;
-                red_sloc += a.sloc;
-            }
-            hotspots.push(HotspotEntry {
-                path: path.clone(),
-                commits_90d: *commits,
-                sloc: a.sloc,
-                max_ccog,
-                score,
-            });
+
+    for (path, &commits) in file_commits {
+        let Some(analysis) = analysis_by_path.get(path.as_str()) else {
+            continue;
+        };
+        let entry = build_hotspot_entry(path, commits, analysis);
+        if commits >= 3 && entry.max_ccog >= 15 {
+            red_count += 1;
+            red_sloc += analysis.sloc;
         }
+        hotspots.push(entry);
     }
+
     hotspots.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
@@ -217,119 +314,114 @@ pub fn mine_git_history(
     });
     hotspots.truncate(15);
 
-    result.red_hotspot_count = red_count;
-    result.red_hotspot_sloc_pct = if total_sloc == 0 {
-        0.0
-    } else {
-        ((red_sloc as f64 / total_sloc as f64) * 100.0).clamp(0.0, 100.0)
-    };
-    result.hotspots = hotspots;
+    HotspotSummary {
+        red_count,
+        red_sloc,
+        hotspots,
+    }
+}
 
-    // M8: Temporal Coupling
-    let active_pairs = pair_cochanges.len();
+fn build_hotspot_entry(path: &str, commits: usize, analysis: &FileAnalysis) -> HotspotEntry {
+    let max_ccog = analysis.functions.iter().map(|f| f.ccog).max().unwrap_or(0);
+    let score = (commits as f64) * (1.0 + max_ccog as f64) * (analysis.sloc as f64).ln_1p();
+    HotspotEntry {
+        path: path.to_string(),
+        commits_90d: commits,
+        sloc: analysis.sloc,
+        max_ccog,
+        score,
+    }
+}
+
+// M8: Temporal Coupling
+fn compute_temporal_coupling_pct(
+    pair_cochanges: &HashMap<(String, String), usize>,
+    file_commits: &HashMap<String, usize>,
+) -> f64 {
     let strongly_coupled = pair_cochanges
         .iter()
-        .filter(|((a, b), count)| {
-            let ca = file_commits.get(a).copied().unwrap_or(1);
-            let cb = file_commits.get(b).copied().unwrap_or(1);
-            let min_c = ca.min(cb).max(1);
-            **count >= 3 && (**count as f64 / min_c as f64) >= 0.5
-        })
+        .filter(|((a, b), count)| is_strongly_coupled(a, b, **count, file_commits))
         .count();
-    result.temporal_coupling_pct = if active_pairs == 0 {
-        0.0
-    } else {
-        ((strongly_coupled as f64 / active_pairs as f64) * 100.0).clamp(0.0, 100.0)
-    };
+    clamped_pct(strongly_coupled, pair_cochanges.len())
+}
 
-    // M14: Change size & test co-change & top-1 author share
-    if !prod_change_sizes.is_empty() {
-        prod_change_sizes.sort_unstable();
-        let mid = prod_change_sizes.len() / 2;
-        result.p50_change_size_loc = prod_change_sizes[mid] as i64;
-        let large = prod_change_sizes.iter().filter(|&&loc| loc > 800).count();
-        result.large_change_pct =
-            ((large as f64 / prod_change_sizes.len() as f64) * 100.0).clamp(0.0, 100.0);
+fn is_strongly_coupled(
+    a: &str,
+    b: &str,
+    count: usize,
+    file_commits: &HashMap<String, usize>,
+) -> bool {
+    let ca = file_commits.get(a).copied().unwrap_or(1);
+    let cb = file_commits.get(b).copied().unwrap_or(1);
+    let min_c = ca.min(cb).max(1);
+    count >= 3 && (count as f64 / min_c as f64) >= 0.5
+}
+
+// M14: Change size distribution
+fn compute_change_size_stats(mut sizes: Vec<usize>) -> (i64, f64) {
+    if sizes.is_empty() {
+        return (0, 0.0);
     }
-    result.test_cochange_pct = if prod_commits_total == 0 {
-        0.0
-    } else {
-        ((prod_commits_with_tests as f64 / prod_commits_total as f64) * 100.0).clamp(0.0, 100.0)
-    };
-    let top1 = author_counts.values().copied().max().unwrap_or(0);
-    result.top1_author_share_90d_pct =
-        ((top1 as f64 / n_commits as f64) * 100.0).clamp(0.0, 100.0);
-
-    result
+    sizes.sort_unstable();
+    let p50 = sizes[sizes.len() / 2] as i64;
+    let large = sizes.iter().filter(|&&loc| loc > 800).count();
+    (p50, clamped_pct(large, sizes.len()))
 }
 
 fn parse_90d_commits(repo_root: &Path) -> Vec<ParsedCommit> {
-    let output = Command::new("git")
-        .args([
+    let Some(raw) = run_git_stdout(
+        repo_root,
+        &[
             "log",
             "--first-parent",
             "--since=90.days.ago",
             "-M",
             "--numstat",
             "--format=__CH_COMMIT__%x00%aI%x00%ae%x00%B%x00__CH_ENDMSG__",
-        ])
-        .current_dir(repo_root)
-        .output();
-    let Ok(output) = output else {
+        ],
+    ) else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
+    raw.split("__CH_COMMIT__\0")
+        .skip(1)
+        .filter_map(parse_commit_chunk)
+        .collect()
+}
+
+fn parse_commit_chunk(chunk: &str) -> Option<ParsedCommit> {
+    let (header_and_msg, numstat_part) = chunk.split_once("\0__CH_ENDMSG__")?;
+    let mut fields = header_and_msg.splitn(3, '\0');
+    let ts_str = fields.next().unwrap_or("").trim();
+    let author_email = fields.next().unwrap_or("").trim().to_ascii_lowercase();
+    let message = fields.next().unwrap_or("").to_string();
+    let dt = DateTime::parse_from_rfc3339(ts_str).ok()?;
+    let files = numstat_part.lines().filter_map(parse_numstat_line).collect();
+
+    Some(ParsedCommit {
+        timestamp: dt.with_timezone(&Utc),
+        author_email,
+        message,
+        files,
+    })
+}
+
+fn parse_numstat_line(line: &str) -> Option<CommitFileStat> {
+    if line.trim().is_empty() {
+        return None;
     }
-
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let mut commits = Vec::new();
-
-    for chunk in raw.split("__CH_COMMIT__\0").skip(1) {
-        let Some((header_and_msg, numstat_part)) = chunk.split_once("\0__CH_ENDMSG__") else {
-            continue;
-        };
-        let mut fields = header_and_msg.splitn(3, '\0');
-        let ts_str = fields.next().unwrap_or("").trim();
-        let author_email = fields.next().unwrap_or("").trim().to_ascii_lowercase();
-        let message = fields.next().unwrap_or("").to_string();
-
-        let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) else {
-            continue;
-        };
-
-        let mut files = Vec::new();
-        for line in numstat_part.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 3 {
-                continue;
-            }
-            let added = parts[0].trim().parse::<usize>().unwrap_or(0);
-            let deleted = parts[1].trim().parse::<usize>().unwrap_or(0);
-            let raw_path = parts[2].trim();
-            let is_rename = raw_path.contains("=>");
-            let clean_path = normalize_rename_path(raw_path);
-            files.push(CommitFileStat {
-                path: clean_path,
-                added,
-                deleted,
-                is_rename,
-            });
-        }
-
-        commits.push(ParsedCommit {
-            timestamp: dt.with_timezone(&Utc),
-            author_email,
-            message,
-            files,
-        });
+    let parts: Vec<&str> = line.split('\t').collect();
+    if parts.len() < 3 {
+        return None;
     }
-
-    commits
+    let added = parts[0].trim().parse::<usize>().unwrap_or(0);
+    let deleted = parts[1].trim().parse::<usize>().unwrap_or(0);
+    let raw_path = parts[2].trim();
+    Some(CommitFileStat {
+        path: normalize_rename_path(raw_path),
+        added,
+        deleted,
+        is_rename: raw_path.contains("=>"),
+    })
 }
 
 fn normalize_rename_path(raw: &str) -> String {
@@ -362,35 +454,15 @@ fn extract_full_history_contributors(
     if identity_cfg.mode == crate::config::IdentityMode::Disabled {
         return Vec::new();
     }
-
-    let output = Command::new("git")
-        .args(["log", "--first-parent", "--format=%aI%x00%ae"])
-        .current_dir(repo_root)
-        .output();
-    let Ok(output) = output else {
+    let Some(raw) = run_git_stdout(repo_root, &["log", "--first-parent", "--format=%aI%x00%ae"])
+    else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
 
     let mut by_user: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let raw = String::from_utf8_lossy(&output.stdout);
     for line in raw.lines() {
-        let Some((ts, email)) = line.split_once('\0') else {
-            continue;
-        };
-        let Some(user_id) = normalize_contributor_id(email, identity_cfg) else {
-            continue;
-        };
-        if let Ok(dt) = DateTime::parse_from_rfc3339(ts.trim()) {
-            let date = dt.date_naive();
-            let days_from_mon = date.weekday().num_days_from_monday() as i64;
-            let monday = date - Duration::days(days_from_mon);
-            by_user
-                .entry(user_id)
-                .or_default()
-                .insert(monday.format("%Y-%m-%d").to_string());
+        if let Some((user_id, monday)) = parse_contributor_week(line, identity_cfg) {
+            by_user.entry(user_id).or_default().insert(monday);
         }
     }
 
@@ -403,19 +475,22 @@ fn extract_full_history_contributors(
         .collect()
 }
 
+fn parse_contributor_week(line: &str, identity_cfg: &IdentityConfig) -> Option<(String, String)> {
+    let (ts, email) = line.split_once('\0')?;
+    let user_id = normalize_contributor_id(email, identity_cfg)?;
+    let dt = DateTime::parse_from_rfc3339(ts.trim()).ok()?;
+    let date = dt.date_naive();
+    let days_from_mon = date.weekday().num_days_from_monday() as i64;
+    let monday = date - Duration::days(days_from_mon);
+    Some((user_id, monday.format("%Y-%m-%d").to_string()))
+}
+
 fn is_ai_authored_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("generated with ")
-        || lower.contains("ai-generated")
-        || (lower.contains("co-authored-by:")
-            && (lower.contains("claude")
-                || lower.contains("gemini")
-                || lower.contains("copilot")
-                || lower.contains("codex")
-                || lower.contains("cursor")
-                || lower.contains("openai")
-                || lower.contains("anthropic")
-                || lower.contains("[bot]")))
+    if AI_MESSAGE_PHRASES.iter().any(|&p| lower.contains(p)) {
+        return true;
+    }
+    lower.contains("co-authored-by:") && AI_COAUTHOR_TOKENS.iter().any(|&t| lower.contains(t))
 }
 
 fn is_lockfile(path: &str) -> bool {
@@ -423,16 +498,5 @@ fn is_lockfile(path: &str) -> bool {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    matches!(
-        name,
-        "Cargo.lock"
-            | "pnpm-lock.yaml"
-            | "package-lock.json"
-            | "yarn.lock"
-            | "uv.lock"
-            | "poetry.lock"
-            | "requirements_lock.txt"
-            | "go.sum"
-            | "Gemfile.lock"
-    )
+    LOCKFILE_NAMES.contains(&name)
 }

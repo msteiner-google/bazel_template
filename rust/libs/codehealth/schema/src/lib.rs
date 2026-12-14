@@ -102,133 +102,117 @@ struct WireMetrics {
     agent_guard_mutation_score_pct: Option<f64>,
 }
 
+macro_rules! build_metrics_struct {
+    (
+        $Target:ident, $src:expr,
+        strings: { $($sfield:ident: $sval:expr),+ $(,)? },
+        extra: { $($efield:ident: $eval:expr),+ $(,)? }
+    ) => {
+        $Target {
+            $($sfield: $sval,)+
+            total_sloc: $src.total_sloc,
+            echs_score: $src.echs_score,
+            ai_friendliness_score: $src.ai_friendliness_score,
+            sqale_tdr_pct: $src.sqale_tdr_pct,
+            remediation_minutes: $src.remediation_minutes,
+            ccog_high_risk_pct: $src.ccog_high_risk_pct,
+            ccog_very_high_pct: $src.ccog_very_high_pct,
+            unit_size_high_risk_pct: $src.unit_size_high_risk_pct,
+            mccabe_high_risk_pct: $src.mccabe_high_risk_pct,
+            clone_density_pct: $src.clone_density_pct,
+            move_to_add_ratio: $src.move_to_add_ratio,
+            dead_symbol_pct: $src.dead_symbol_pct,
+            short_term_churn_14d_pct: $src.short_term_churn_14d_pct,
+            red_hotspot_count: $src.red_hotspot_count,
+            red_hotspot_sloc_pct: $src.red_hotspot_sloc_pct,
+            propagation_cost_pct: $src.propagation_cost_pct,
+            cyclic_component_count: $src.cyclic_component_count,
+            temporal_coupling_pct: $src.temporal_coupling_pct,
+            ai_authored_commit_pct: $src.ai_authored_commit_pct,
+            branch_coverage_pct: $src.branch_coverage_pct,
+            assertion_density_100loc: $src.assertion_density_100loc,
+            mutation_score_pct: $src.mutation_score_pct,
+            sast_high_per_kloc: $src.sast_high_per_kloc,
+            secrets_count: $src.secrets_count,
+            satd_per_kloc: $src.satd_per_kloc,
+            agent_stub_count: $src.agent_stub_count,
+            hallucinated_pkg_count: $src.hallucinated_pkg_count,
+            osv_vuln_count: $src.osv_vuln_count,
+            restricted_license_count: $src.restricted_license_count,
+            agent_eval_coverage_pct: $src.agent_eval_coverage_pct,
+            type_suppression_per_kloc: $src.type_suppression_per_kloc,
+            silent_failure_count: $src.silent_failure_count,
+            p50_change_size_loc: $src.p50_change_size_loc,
+            large_change_pct: $src.large_change_pct,
+            test_cochange_pct: $src.test_cochange_pct,
+            top1_author_share_90d_pct: $src.top1_author_share_90d_pct,
+            handoff_override: $src.handoff_override,
+            agent_claims_proven_count: $src.agent_claims_proven_count,
+            agent_claims_violated_count: $src.agent_claims_violated_count,
+            agent_tcb_violation_count: $src.agent_tcb_violation_count,
+            agent_guard_mutation_score_pct: $src.agent_guard_mutation_score_pct,
+            $($efield: $eval,)+
+        }
+    };
+}
+
 impl From<WireMetrics> for CodeHealthMetrics {
     fn from(w: WireMetrics) -> Self {
-        Self {
-            schema_version: w.schema_version,
-            captured_at: w.captured_at,
-            project_id: w.project_id,
-            repo_slot: w.repo_slot,
-            scope_mode: w.scope_mode,
-            analyzer_version: w.analyzer_version,
-            total_sloc: w.total_sloc,
-            echs_score: w.echs_score,
-            ai_friendliness_score: w.ai_friendliness_score,
-            sqale_tdr_pct: w.sqale_tdr_pct,
-            remediation_minutes: w.remediation_minutes,
-            ccog_high_risk_pct: w.ccog_high_risk_pct,
-            ccog_very_high_pct: w.ccog_very_high_pct,
-            unit_size_high_risk_pct: w.unit_size_high_risk_pct,
-            mccabe_high_risk_pct: w.mccabe_high_risk_pct,
-            clone_density_pct: w.clone_density_pct,
-            move_to_add_ratio: w.move_to_add_ratio,
-            dead_symbol_pct: w.dead_symbol_pct,
-            short_term_churn_14d_pct: w.short_term_churn_14d_pct,
-            red_hotspot_count: w.red_hotspot_count,
-            red_hotspot_sloc_pct: w.red_hotspot_sloc_pct,
-            propagation_cost_pct: w.propagation_cost_pct,
-            cyclic_component_count: w.cyclic_component_count,
-            temporal_coupling_pct: w.temporal_coupling_pct,
-            ai_authored_commit_pct: w.ai_authored_commit_pct,
-            branch_coverage_pct: w.branch_coverage_pct,
-            assertion_density_100loc: w.assertion_density_100loc,
-            mutation_score_pct: w.mutation_score_pct,
-            sast_high_per_kloc: w.sast_high_per_kloc,
-            secrets_count: w.secrets_count,
-            satd_per_kloc: w.satd_per_kloc,
-            agent_stub_count: w.agent_stub_count,
-            hallucinated_pkg_count: w.hallucinated_pkg_count,
-            osv_vuln_count: w.osv_vuln_count,
-            restricted_license_count: w.restricted_license_count,
-            agent_eval_coverage_pct: w.agent_eval_coverage_pct,
-            type_suppression_per_kloc: w.type_suppression_per_kloc,
-            silent_failure_count: w.silent_failure_count,
-            p50_change_size_loc: w.p50_change_size_loc,
-            large_change_pct: w.large_change_pct,
-            test_cochange_pct: w.test_cochange_pct,
-            top1_author_share_90d_pct: w.top1_author_share_90d_pct,
-            contributors: w
-                .contributors
-                .into_iter()
-                .map(|c| OrgContributor {
-                    user_id: c.user_id,
-                    active_weeks: c.active_weeks,
-                })
-                .collect(),
-            short_summary: w.short_summary.map(normalize_summary_ws),
-            findings_summary: w.findings_summary.map(normalize_multiline_ws),
-            handoff_override: w.handoff_override,
-            handoff_override_rationale: w.handoff_override_rationale.map(normalize_summary_ws),
-            agent_claims_proven_count: w.agent_claims_proven_count,
-            agent_claims_violated_count: w.agent_claims_violated_count,
-            agent_tcb_violation_count: w.agent_tcb_violation_count,
-            agent_guard_mutation_score_pct: w.agent_guard_mutation_score_pct,
-        }
+        let contributors = w
+            .contributors
+            .into_iter()
+            .map(|c| OrgContributor {
+                user_id: c.user_id,
+                active_weeks: c.active_weeks,
+            })
+            .collect();
+        build_metrics_struct!(
+            Self, w,
+            strings: {
+                schema_version: w.schema_version,
+                captured_at: w.captured_at,
+                project_id: w.project_id,
+                repo_slot: w.repo_slot,
+                scope_mode: w.scope_mode,
+                analyzer_version: w.analyzer_version,
+            },
+            extra: {
+                contributors: contributors,
+                short_summary: w.short_summary.map(normalize_summary_ws),
+                findings_summary: w.findings_summary.map(normalize_multiline_ws),
+                handoff_override_rationale: w.handoff_override_rationale.map(normalize_summary_ws),
+            }
+        )
     }
 }
 
 impl From<&CodeHealthMetrics> for WireMetrics {
     fn from(m: &CodeHealthMetrics) -> Self {
-        Self {
-            schema_version: m.schema_version.clone(),
-            captured_at: m.captured_at.clone(),
-            project_id: m.project_id.clone(),
-            repo_slot: m.repo_slot.clone(),
-            scope_mode: m.scope_mode.clone(),
-            analyzer_version: m.analyzer_version.clone(),
-            total_sloc: m.total_sloc,
-            echs_score: m.echs_score,
-            ai_friendliness_score: m.ai_friendliness_score,
-            sqale_tdr_pct: m.sqale_tdr_pct,
-            remediation_minutes: m.remediation_minutes,
-            ccog_high_risk_pct: m.ccog_high_risk_pct,
-            ccog_very_high_pct: m.ccog_very_high_pct,
-            unit_size_high_risk_pct: m.unit_size_high_risk_pct,
-            mccabe_high_risk_pct: m.mccabe_high_risk_pct,
-            clone_density_pct: m.clone_density_pct,
-            move_to_add_ratio: m.move_to_add_ratio,
-            dead_symbol_pct: m.dead_symbol_pct,
-            short_term_churn_14d_pct: m.short_term_churn_14d_pct,
-            red_hotspot_count: m.red_hotspot_count,
-            red_hotspot_sloc_pct: m.red_hotspot_sloc_pct,
-            propagation_cost_pct: m.propagation_cost_pct,
-            cyclic_component_count: m.cyclic_component_count,
-            temporal_coupling_pct: m.temporal_coupling_pct,
-            ai_authored_commit_pct: m.ai_authored_commit_pct,
-            branch_coverage_pct: m.branch_coverage_pct,
-            assertion_density_100loc: m.assertion_density_100loc,
-            mutation_score_pct: m.mutation_score_pct,
-            sast_high_per_kloc: m.sast_high_per_kloc,
-            secrets_count: m.secrets_count,
-            satd_per_kloc: m.satd_per_kloc,
-            agent_stub_count: m.agent_stub_count,
-            hallucinated_pkg_count: m.hallucinated_pkg_count,
-            osv_vuln_count: m.osv_vuln_count,
-            restricted_license_count: m.restricted_license_count,
-            agent_eval_coverage_pct: m.agent_eval_coverage_pct,
-            type_suppression_per_kloc: m.type_suppression_per_kloc,
-            silent_failure_count: m.silent_failure_count,
-            p50_change_size_loc: m.p50_change_size_loc,
-            large_change_pct: m.large_change_pct,
-            test_cochange_pct: m.test_cochange_pct,
-            top1_author_share_90d_pct: m.top1_author_share_90d_pct,
-            contributors: m
-                .contributors
-                .iter()
-                .map(|c| WireContributor {
-                    user_id: c.user_id.clone(),
-                    active_weeks: c.active_weeks.clone(),
-                })
-                .collect(),
-            short_summary: m.short_summary.clone(),
-            findings_summary: m.findings_summary.clone(),
-            handoff_override: m.handoff_override,
-            handoff_override_rationale: m.handoff_override_rationale.clone(),
-            agent_claims_proven_count: m.agent_claims_proven_count,
-            agent_claims_violated_count: m.agent_claims_violated_count,
-            agent_tcb_violation_count: m.agent_tcb_violation_count,
-            agent_guard_mutation_score_pct: m.agent_guard_mutation_score_pct,
-        }
+        let contributors = m
+            .contributors
+            .iter()
+            .map(|c| WireContributor {
+                user_id: c.user_id.clone(),
+                active_weeks: c.active_weeks.clone(),
+            })
+            .collect();
+        build_metrics_struct!(
+            Self, m,
+            strings: {
+                schema_version: m.schema_version.clone(),
+                captured_at: m.captured_at.clone(),
+                project_id: m.project_id.clone(),
+                repo_slot: m.repo_slot.clone(),
+                scope_mode: m.scope_mode.clone(),
+                analyzer_version: m.analyzer_version.clone(),
+            },
+            extra: {
+                contributors: contributors,
+                short_summary: m.short_summary.clone(),
+                findings_summary: m.findings_summary.clone(),
+                handoff_override_rationale: m.handoff_override_rationale.clone(),
+            }
+        )
     }
 }
 
@@ -290,8 +274,46 @@ fn check_non_neg_i64(name: &str, v: i64) -> Result<(), SchemaError> {
     Ok(())
 }
 
-/// Validates all IP, PII, range, format, and domain invariants on `CodeHealthMetrics`.
-pub fn validate(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
+fn check_slug(field: &str, value: &str) -> Result<(), SchemaError> {
+    if !slug_re().is_match(value) {
+        return Err(SchemaError::Validation(format!(
+            "{field} '{value}' violates ^[a-z0-9][a-z0-9_-]{{0,127}}$"
+        )));
+    }
+    Ok(())
+}
+
+fn check_opt_range(name: &str, v: Option<f64>, min: f64, max: f64) -> Result<(), SchemaError> {
+    if let Some(val) = v {
+        check_range(name, val, min, max)?;
+    }
+    Ok(())
+}
+
+fn check_opt_non_neg_f64(name: &str, v: Option<f64>) -> Result<(), SchemaError> {
+    if let Some(val) = v {
+        check_non_neg_f64(name, val)?;
+    }
+    Ok(())
+}
+
+fn check_opt_non_neg_i64(name: &str, v: Option<i64>) -> Result<(), SchemaError> {
+    if let Some(val) = v {
+        check_non_neg_i64(name, val)?;
+    }
+    Ok(())
+}
+
+fn check_max_chars(name: &str, value: Option<&str>, limit: usize) -> Result<(), SchemaError> {
+    if value.is_some_and(|s| s.chars().count() > limit) {
+        return Err(SchemaError::Validation(format!(
+            "{name} exceeds {limit} chars"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_metadata(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
     if m.schema_version != "1.0" {
         return Err(SchemaError::Validation(format!(
             "schema_version must be '1.0', got '{}'",
@@ -304,18 +326,8 @@ pub fn validate(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
             m.captured_at
         ))
     })?;
-    if !slug_re().is_match(&m.project_id) {
-        return Err(SchemaError::Validation(format!(
-            "project_id '{}' violates ^[a-z0-9][a-z0-9_-]{{0,127}}$",
-            m.project_id
-        )));
-    }
-    if !slug_re().is_match(&m.repo_slot) {
-        return Err(SchemaError::Validation(format!(
-            "repo_slot '{}' violates ^[a-z0-9][a-z0-9_-]{{0,127}}$",
-            m.repo_slot
-        )));
-    }
+    check_slug("project_id", &m.project_id)?;
+    check_slug("repo_slot", &m.repo_slot)?;
     if !matches!(m.scope_mode.as_str(), "scoped_paths_only" | "full_repo_agg") {
         return Err(SchemaError::Validation(format!(
             "scope_mode '{}' must be 'scoped_paths_only' or 'full_repo_agg'",
@@ -328,13 +340,14 @@ pub fn validate(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
             m.analyzer_version
         )));
     }
-
     check_non_neg_i64("total_sloc", m.total_sloc)?;
     check_range("echs_score", m.echs_score, 1.0, 10.0)?;
     check_range("ai_friendliness_score", m.ai_friendliness_score, 1.0, 10.0)?;
     check_range("sqale_tdr_pct", m.sqale_tdr_pct, 0.0, 100.0)?;
-    check_non_neg_i64("remediation_minutes", m.remediation_minutes)?;
+    check_non_neg_i64("remediation_minutes", m.remediation_minutes)
+}
 
+fn validate_percentage_metrics(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
     for (name, v) in [
         ("ccog_high_risk_pct", m.ccog_high_risk_pct),
         ("ccog_very_high_pct", m.ccog_very_high_pct),
@@ -359,11 +372,12 @@ pub fn validate(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
         ("agent_eval_coverage_pct", m.agent_eval_coverage_pct),
         ("agent_guard_mutation_score_pct", m.agent_guard_mutation_score_pct),
     ] {
-        if let Some(v) = opt {
-            check_range(name, v, 0.0, 100.0)?;
-        }
+        check_opt_range(name, opt, 0.0, 100.0)?;
     }
+    Ok(())
+}
 
+fn validate_non_negative_metrics(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
     for (name, v) in [
         ("move_to_add_ratio", m.move_to_add_ratio),
         ("assertion_density_100loc", m.assertion_density_100loc),
@@ -375,11 +389,8 @@ pub fn validate(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
         ("sast_high_per_kloc", m.sast_high_per_kloc),
         ("type_suppression_per_kloc", m.type_suppression_per_kloc),
     ] {
-        if let Some(v) = opt {
-            check_non_neg_f64(name, v)?;
-        }
+        check_opt_non_neg_f64(name, opt)?;
     }
-
     for (name, v) in [
         ("red_hotspot_count", m.red_hotspot_count),
         ("cyclic_component_count", m.cyclic_component_count),
@@ -398,13 +409,36 @@ pub fn validate(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
         ("agent_claims_violated_count", m.agent_claims_violated_count),
         ("agent_tcb_violation_count", m.agent_tcb_violation_count),
     ] {
-        if let Some(v) = opt {
-            check_non_neg_i64(name, v)?;
-        }
+        check_opt_non_neg_i64(name, opt)?;
     }
+    Ok(())
+}
 
+fn validate_active_weeks(user_id: &str, weeks: &[String]) -> Result<(), SchemaError> {
+    let mut prev: Option<NaiveDate> = None;
+    for w in weeks {
+        let d = NaiveDate::parse_from_str(w, "%Y-%m-%d").map_err(|e| {
+            SchemaError::Validation(format!("active_week '{w}' invalid YYYY-MM-DD: {e}"))
+        })?;
+        if d.weekday() != Weekday::Mon {
+            return Err(SchemaError::Validation(format!(
+                "active_week '{w}' must be an ISO Monday, got {:?}",
+                d.weekday()
+            )));
+        }
+        if prev.is_some_and(|p| d <= p) {
+            return Err(SchemaError::Validation(format!(
+                "active_weeks for '{user_id}' must be strictly sorted & deduplicated"
+            )));
+        }
+        prev = Some(d);
+    }
+    Ok(())
+}
+
+fn validate_contributors(contributors: &[OrgContributor]) -> Result<(), SchemaError> {
     let mut seen_users = BTreeSet::new();
-    for c in &m.contributors {
+    for c in contributors {
         if c.user_id.contains('@') || !user_id_re().is_match(&c.user_id) {
             return Err(SchemaError::Validation(format!(
                 "contributor user_id '{}' must be a bare slug matching ^[a-z0-9][a-z0-9._-]{{0,127}}$ (never raw email)",
@@ -417,71 +451,48 @@ pub fn validate(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
                 c.user_id
             )));
         }
-        let mut prev: Option<NaiveDate> = None;
-        for w in &c.active_weeks {
-            let d = NaiveDate::parse_from_str(w, "%Y-%m-%d").map_err(|e| {
-                SchemaError::Validation(format!("active_week '{w}' invalid YYYY-MM-DD: {e}"))
-            })?;
-            if d.weekday() != Weekday::Mon {
-                return Err(SchemaError::Validation(format!(
-                    "active_week '{w}' must be an ISO Monday, got {:?}",
-                    d.weekday()
-                )));
-            }
-            if let Some(p) = prev {
-                if d <= p {
-                    return Err(SchemaError::Validation(format!(
-                        "active_weeks for '{}' must be strictly sorted & deduplicated",
-                        c.user_id
-                    )));
-                }
-            }
-            prev = Some(d);
-        }
+        validate_active_weeks(&c.user_id, &c.active_weeks)?;
     }
+    Ok(())
+}
 
-    if let Some(s) = &m.short_summary {
-        if s.chars().count() > 280 {
-            return Err(SchemaError::Validation(
-                "short_summary exceeds 280 chars".to_string(),
-            ));
-        }
-    }
-    if let Some(s) = &m.findings_summary {
-        if s.chars().count() > 8192 {
-            return Err(SchemaError::Validation(
-                "findings_summary exceeds 8192 chars".to_string(),
-            ));
-        }
-    }
-
-    match (m.handoff_override, &m.handoff_override_rationale) {
-        (true, None) => {
-            return Err(SchemaError::Validation(
-                "handoff_override=true requires handoff_override_rationale".to_string(),
-            ));
-        }
-        (true, Some(r)) if r.trim().is_empty() => {
-            return Err(SchemaError::Validation(
-                "handoff_override_rationale must not be empty when handoff_override=true"
-                    .to_string(),
-            ));
-        }
-        (true, Some(r)) if r.chars().count() > 1024 => {
-            return Err(SchemaError::Validation(
-                "handoff_override_rationale exceeds 1024 chars".to_string(),
-            ));
-        }
-        (false, Some(_)) => {
+fn validate_handoff_override(overridden: bool, rationale: Option<&str>) -> Result<(), SchemaError> {
+    if !overridden {
+        if rationale.is_some() {
             return Err(SchemaError::Validation(
                 "handoff_override_rationale must be omitted when handoff_override=false"
                     .to_string(),
             ));
         }
-        _ => {}
+        return Ok(());
     }
-
+    let Some(r) = rationale else {
+        return Err(SchemaError::Validation(
+            "handoff_override=true requires handoff_override_rationale".to_string(),
+        ));
+    };
+    if r.trim().is_empty() {
+        return Err(SchemaError::Validation(
+            "handoff_override_rationale must not be empty when handoff_override=true".to_string(),
+        ));
+    }
+    if r.chars().count() > 1024 {
+        return Err(SchemaError::Validation(
+            "handoff_override_rationale exceeds 1024 chars".to_string(),
+        ));
+    }
     Ok(())
+}
+
+/// Validates all IP, PII, range, format, and domain invariants on `CodeHealthMetrics`.
+pub fn validate(m: &CodeHealthMetrics) -> Result<(), SchemaError> {
+    validate_metadata(m)?;
+    validate_percentage_metrics(m)?;
+    validate_non_negative_metrics(m)?;
+    validate_contributors(&m.contributors)?;
+    check_max_chars("short_summary", m.short_summary.as_deref(), 280)?;
+    check_max_chars("findings_summary", m.findings_summary.as_deref(), 8192)?;
+    validate_handoff_override(m.handoff_override, m.handoff_override_rationale.as_deref())
 }
 
 /// Strictly decodes JSON bytes (`deny_unknown_fields`), normalizes summary whitespace, and validates.
@@ -572,56 +583,34 @@ pub struct HandoffGateResult {
     pub checks: Vec<HandoffCheck>,
 }
 
+fn handoff_check(id: &str, label: &str, passed: bool, detail: String) -> HandoffCheck {
+    HandoffCheck {
+        id: id.into(),
+        label: label.into(),
+        passed,
+        detail,
+    }
+}
+
 /// Evaluates the canonical 6-check Handoff Readiness Gate.
 pub fn evaluate_handoff_gate(m: &CodeHealthMetrics) -> HandoffGateResult {
-    let checks = vec![
-        HandoffCheck {
-            id: "echs_score".into(),
-            label: "ECHS Score >= 6.5".into(),
-            passed: m.echs_score >= 6.5,
-            detail: format!("{:.2} / 10.0", m.echs_score),
-        },
-        HandoffCheck {
-            id: "sqale_tdr_pct".into(),
-            label: "SQALE Tech Debt Ratio <= 10.0%".into(),
-            passed: m.sqale_tdr_pct <= 10.0,
-            detail: format!("{:.2}%", m.sqale_tdr_pct),
-        },
-        HandoffCheck {
-            id: "secrets_count".into(),
-            label: "Zero Hardcoded Secrets".into(),
-            passed: m.secrets_count == 0,
-            detail: format!("{} secret(s)", m.secrets_count),
-        },
-        HandoffCheck {
-            id: "hallucinated_pkg_count".into(),
-            label: "Zero Hallucinated Packages".into(),
-            passed: m.hallucinated_pkg_count == 0,
-            detail: format!("{} package(s)", m.hallucinated_pkg_count),
-        },
-        HandoffCheck {
-            id: "osv_vuln_count".into(),
-            label: "Zero Known OSV Vulnerabilities".into(),
-            passed: m.osv_vuln_count == 0,
-            detail: format!("{} vuln(s)", m.osv_vuln_count),
-        },
-        HandoffCheck {
-            id: "agent_stub_count".into(),
-            label: "Zero Unfinished Agent Stubs".into(),
-            passed: m.agent_stub_count == 0,
-            detail: format!("{} stub(s)", m.agent_stub_count),
-        },
+    let mut checks = vec![
+        handoff_check("echs_score", "ECHS Score >= 6.5", m.echs_score >= 6.5, format!("{:.2} / 10.0", m.echs_score)),
+        handoff_check("sqale_tdr_pct", "SQALE Tech Debt Ratio <= 10.0%", m.sqale_tdr_pct <= 10.0, format!("{:.2}%", m.sqale_tdr_pct)),
+        handoff_check("secrets_count", "Zero Hardcoded Secrets", m.secrets_count == 0, format!("{} secret(s)", m.secrets_count)),
+        handoff_check("hallucinated_pkg_count", "Zero Hallucinated Packages", m.hallucinated_pkg_count == 0, format!("{} package(s)", m.hallucinated_pkg_count)),
+        handoff_check("osv_vuln_count", "Zero Known OSV Vulnerabilities", m.osv_vuln_count == 0, format!("{} vuln(s)", m.osv_vuln_count)),
+        handoff_check("agent_stub_count", "Zero Unfinished Agent Stubs", m.agent_stub_count == 0, format!("{} stub(s)", m.agent_stub_count)),
     ];
-    let mut checks = checks;
     if m.agent_claims_violated_count.is_some() || m.agent_tcb_violation_count.is_some() {
         let violated = m.agent_claims_violated_count.unwrap_or(0);
         let tcb = m.agent_tcb_violation_count.unwrap_or(0);
-        checks.push(HandoffCheck {
-            id: "agent_verification".into(),
-            label: "Zero Agent Control-Flow / TCB Violations".into(),
-            passed: violated == 0 && tcb == 0,
-            detail: format!("{violated} violated claim(s), {tcb} TCB violation(s)"),
-        });
+        checks.push(handoff_check(
+            "agent_verification",
+            "Zero Agent Control-Flow / TCB Violations",
+            violated == 0 && tcb == 0,
+            format!("{violated} violated claim(s), {tcb} TCB violation(s)"),
+        ));
     }
     let all_passed = checks.iter().all(|c| c.passed);
     HandoffGateResult {
@@ -632,51 +621,57 @@ pub fn evaluate_handoff_gate(m: &CodeHealthMetrics) -> HandoffGateResult {
     }
 }
 
+fn apply_sample_complexity_metrics(m: &mut CodeHealthMetrics) {
+    m.total_sloc = 12_400;
+    m.echs_score = 8.1;
+    m.ai_friendliness_score = 7.8;
+    m.sqale_tdr_pct = 4.2;
+    m.remediation_minutes = 95;
+    m.ccog_high_risk_pct = 3.1;
+    m.ccog_very_high_pct = 0.4;
+    m.unit_size_high_risk_pct = 2.5;
+    m.mccabe_high_risk_pct = 1.8;
+    m.clone_density_pct = 1.2;
+    m.move_to_add_ratio = 0.25;
+    m.dead_symbol_pct = 2.0;
+    m.short_term_churn_14d_pct = 4.5;
+    m.red_hotspot_count = 1;
+    m.red_hotspot_sloc_pct = 1.1;
+    m.propagation_cost_pct = 12.0;
+    m.cyclic_component_count = 0;
+    m.temporal_coupling_pct = 6.0;
+}
+
+fn apply_sample_quality_metrics(m: &mut CodeHealthMetrics) {
+    m.ai_authored_commit_pct = 22.0;
+    m.branch_coverage_pct = Some(81.5);
+    m.assertion_density_100loc = 4.2;
+    m.mutation_score_pct = None;
+    m.sast_high_per_kloc = Some(0.0);
+    m.secrets_count = 0;
+    m.satd_per_kloc = 0.8;
+    m.agent_stub_count = 0;
+    m.hallucinated_pkg_count = 0;
+    m.osv_vuln_count = 0;
+    m.restricted_license_count = 0;
+    m.agent_eval_coverage_pct = Some(75.0);
+    m.type_suppression_per_kloc = Some(0.3);
+    m.silent_failure_count = 0;
+    m.p50_change_size_loc = 84;
+    m.large_change_pct = 5.0;
+    m.test_cochange_pct = 68.0;
+    m.top1_author_share_90d_pct = 42.0;
+}
+
 /// Helper returning a valid sample `CodeHealthMetrics` for tests and fixtures.
 pub fn sample_valid_metrics() -> CodeHealthMetrics {
-    CodeHealthMetrics {
+    let mut m = CodeHealthMetrics {
         schema_version: "1.0".into(),
         captured_at: "2026-12-13T12:00:00Z".into(),
         project_id: "acme_platform".into(),
         repo_slot: "core_api".into(),
         scope_mode: "full_repo_agg".into(),
         analyzer_version: "0.1.0".into(),
-        total_sloc: 12_400,
-        echs_score: 8.1,
-        ai_friendliness_score: 7.8,
-        sqale_tdr_pct: 4.2,
-        remediation_minutes: 95,
-        ccog_high_risk_pct: 3.1,
-        ccog_very_high_pct: 0.4,
-        unit_size_high_risk_pct: 2.5,
-        mccabe_high_risk_pct: 1.8,
-        clone_density_pct: 1.2,
-        move_to_add_ratio: 0.25,
-        dead_symbol_pct: 2.0,
-        short_term_churn_14d_pct: 4.5,
-        red_hotspot_count: 1,
-        red_hotspot_sloc_pct: 1.1,
-        propagation_cost_pct: 12.0,
-        cyclic_component_count: 0,
-        temporal_coupling_pct: 6.0,
-        ai_authored_commit_pct: 22.0,
-        branch_coverage_pct: Some(81.5),
-        assertion_density_100loc: 4.2,
-        mutation_score_pct: None,
-        sast_high_per_kloc: Some(0.0),
-        secrets_count: 0,
-        satd_per_kloc: 0.8,
-        agent_stub_count: 0,
-        hallucinated_pkg_count: 0,
-        osv_vuln_count: 0,
-        restricted_license_count: 0,
-        agent_eval_coverage_pct: Some(75.0),
-        type_suppression_per_kloc: Some(0.3),
-        silent_failure_count: 0,
-        p50_change_size_loc: 84,
-        large_change_pct: 5.0,
-        test_cochange_pct: 68.0,
-        top1_author_share_90d_pct: 42.0,
         contributors: vec![OrgContributor {
             user_id: "alice".into(),
             active_weeks: vec!["2026-12-07".into(), "2026-12-14".into()],
@@ -689,7 +684,11 @@ pub fn sample_valid_metrics() -> CodeHealthMetrics {
         agent_claims_violated_count: Some(0),
         agent_tcb_violation_count: Some(0),
         agent_guard_mutation_score_pct: Some(100.0),
-    }
+        ..Default::default()
+    };
+    apply_sample_complexity_metrics(&mut m);
+    apply_sample_quality_metrics(&mut m);
+    m
 }
 
 #[cfg(test)]

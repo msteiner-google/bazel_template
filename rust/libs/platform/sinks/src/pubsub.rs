@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -61,18 +61,9 @@ impl PubsubSink {
             return Err(SinkError::Config("pubsub topic cannot be empty".into()));
         }
 
-        let endpoint = match endpoint_override {
-            Some(url) => {
-                let trimmed = url.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err(SinkError::Config(
-                        "pubsub endpoint_override cannot be empty when specified".into(),
-                    ));
-                }
-                trimmed
-            }
-            None => format!("https://pubsub.googleapis.com/v1/{trimmed_topic}:publish"),
-        };
+        let endpoint = crate::resolve_endpoint_override("pubsub", endpoint_override, || {
+            format!("https://pubsub.googleapis.com/v1/{trimmed_topic}:publish")
+        })?;
 
         let client = Client::builder()
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
@@ -130,6 +121,34 @@ impl PubsubSink {
             ordering_key,
         })
     }
+
+    fn build_receipts(
+        &self,
+        records: &[OutboundRecord],
+        message_ids: &[String],
+    ) -> Vec<PublishReceipt> {
+        records
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| PublishReceipt {
+                kind: self.kind(),
+                idempotency_key: r.idempotency_key.clone(),
+                remote_id: message_ids.get(idx).cloned(),
+            })
+            .collect()
+    }
+}
+
+fn parse_message_ids(body: &str) -> Result<Vec<String>, SinkError> {
+    if body.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: PublishResponse = serde_json::from_str(body).map_err(|e| {
+        SinkError::Transient(format!(
+            "failed to parse pubsub publish response JSON: {e}"
+        ))
+    })?;
+    Ok(parsed.message_ids)
 }
 
 #[async_trait]
@@ -168,10 +187,10 @@ impl RecordSink for PubsubSink {
             return Ok(Vec::new());
         }
 
-        let mut messages = Vec::with_capacity(records.len());
-        for record in records {
-            messages.push(self.encode_message(record)?);
-        }
+        let messages = records
+            .iter()
+            .map(|r| self.encode_message(r))
+            .collect::<Result<Vec<_>, _>>()?;
 
         let token = self.auth.access_token().await?;
         let resp = self
@@ -189,42 +208,11 @@ impl RecordSink for PubsubSink {
             .await
             .map_err(|e| SinkError::Transient(format!("failed to read pubsub response: {e}")))?;
 
-        if status.is_success() {
-            let message_ids = if body.trim().is_empty() {
-                Vec::new()
-            } else {
-                let parsed: PublishResponse = serde_json::from_str(&body).map_err(|e| {
-                    SinkError::Transient(format!(
-                        "failed to parse pubsub publish response JSON: {e}"
-                    ))
-                })?;
-                parsed.message_ids
-            };
-
-            let receipts = records
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| PublishReceipt {
-                    kind: self.kind(),
-                    idempotency_key: r.idempotency_key.clone(),
-                    remote_id: message_ids.get(idx).cloned(),
-                })
-                .collect();
-            return Ok(receipts);
+        if !status.is_success() {
+            return Err(crate::classify_http_error("pubsub", status, &body));
         }
 
-        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            return Err(SinkError::Transient(format!(
-                "pubsub HTTP {status}: {body}"
-            )));
-        }
-
-        if status.is_client_error() {
-            return Err(SinkError::Permanent(format!(
-                "pubsub HTTP {status}: {body}"
-            )));
-        }
-
-        Err(SinkError::Http(format!("pubsub HTTP {status}: {body}")))
+        let message_ids = parse_message_ids(&body)?;
+        Ok(self.build_receipts(records, &message_ids))
     }
 }

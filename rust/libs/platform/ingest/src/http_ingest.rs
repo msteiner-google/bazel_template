@@ -95,59 +95,69 @@ fn extract_safe_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
     out
 }
 
-async fn handle_http_ingest(
-    State(state): State<HttpIngestState>,
-    headers: HeaderMap,
-    body: Body,
-) -> StatusCode {
-    if let Some(expected) = state.expected_bearer_token.as_deref() {
-        if !verify_bearer_auth(&headers, expected) {
-            tracing::warn!(
-                source_kind = SOURCE_KIND,
-                "rejecting unauthenticated http_ingest request"
-            );
-            return StatusCode::UNAUTHORIZED;
-        }
-    }
+fn check_bearer_auth(state: &HttpIngestState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let unauthorized = state
+        .expected_bearer_token
+        .as_deref()
+        .is_some_and(|expected| !verify_bearer_auth(headers, expected));
 
-    if let Some(content_length) = headers
+    if unauthorized {
+        tracing::warn!(
+            source_kind = SOURCE_KIND,
+            "rejecting unauthenticated http_ingest request"
+        );
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
+fn check_http_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<(), StatusCode> {
+    let oversized = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok())
-    {
-        if content_length > state.max_bytes {
-            tracing::warn!(
-                source_kind = SOURCE_KIND,
-                content_length,
-                max_bytes = state.max_bytes,
-                "rejecting oversized http_ingest request via Content-Length"
-            );
-            return StatusCode::PAYLOAD_TOO_LARGE;
-        }
+        .filter(|&len| len > max_bytes);
+
+    if let Some(content_length) = oversized {
+        tracing::warn!(
+            source_kind = SOURCE_KIND,
+            content_length,
+            max_bytes,
+            "rejecting oversized http_ingest request via Content-Length"
+        );
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
+    Ok(())
+}
 
-    let bytes = match to_bytes(body, state.max_bytes).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let msg = err.to_string();
-            tracing::warn!(
-                source_kind = SOURCE_KIND,
-                error = %msg,
-                max_bytes = state.max_bytes,
-                "failed to read http_ingest body"
-            );
-            if msg.to_ascii_lowercase().contains("limit") {
-                return StatusCode::PAYLOAD_TOO_LARGE;
-            }
-            return StatusCode::BAD_REQUEST;
-        }
-    };
-
-    if bytes.len() > state.max_bytes {
-        return StatusCode::PAYLOAD_TOO_LARGE;
+fn classify_body_read_error(err: &impl std::fmt::Display, max_bytes: usize) -> StatusCode {
+    let msg = err.to_string();
+    tracing::warn!(
+        source_kind = SOURCE_KIND,
+        error = %msg,
+        max_bytes,
+        "failed to read http_ingest body"
+    );
+    if msg.to_ascii_lowercase().contains("limit") {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::BAD_REQUEST
     }
+}
 
-    let content_type = detect_http_format(&headers);
+async fn read_http_body(body: Body, max_bytes: usize) -> Result<Vec<u8>, StatusCode> {
+    let bytes = to_bytes(body, max_bytes)
+        .await
+        .map_err(|err| classify_body_read_error(&err, max_bytes))?;
+
+    if bytes.len() > max_bytes {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(bytes.to_vec())
+}
+
+fn build_http_envelope(headers: &HeaderMap, bytes: Vec<u8>) -> RawEnvelope {
+    let content_type = detect_http_format(headers);
     let message_id = headers
         .get(IDEMPOTENCY_KEY_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -156,36 +166,65 @@ async fn handle_http_ingest(
         .map(str::to_string)
         .unwrap_or_else(|| sha256_hex(&bytes));
 
-    let envelope = RawEnvelope {
-        message_id: message_id.clone(),
+    RawEnvelope {
+        message_id,
         source_kind: SOURCE_KIND,
         content_type,
-        bytes: bytes.to_vec(),
-        headers: extract_safe_headers(&headers),
-    };
-
-    match state.handler.handle(envelope).await {
-        Ok(()) => StatusCode::NO_CONTENT,
-        Err(IngestError::PayloadTooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
-        Err(err @ (IngestError::InvalidEncoding(_) | IngestError::ValidationFailed(_))) => {
-            tracing::warn!(
-                source_kind = SOURCE_KIND,
-                message_id = %message_id,
-                error = %err,
-                "permanent ingest error on http_ingest"
-            );
-            StatusCode::BAD_REQUEST
-        }
-        Err(IngestError::TransientFailure(err)) => {
-            tracing::warn!(
-                source_kind = SOURCE_KIND,
-                message_id = %message_id,
-                error = %err,
-                "transient ingest error on http_ingest"
-            );
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        bytes,
+        headers: extract_safe_headers(headers),
     }
+}
+
+fn map_http_handler_error(message_id: &str, err: IngestError) -> StatusCode {
+    if matches!(err, IngestError::PayloadTooLarge) {
+        return StatusCode::PAYLOAD_TOO_LARGE;
+    }
+    if let IngestError::TransientFailure(ref inner) = err {
+        tracing::warn!(
+            source_kind = SOURCE_KIND,
+            message_id = %message_id,
+            error = %inner,
+            "transient ingest error on http_ingest"
+        );
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+
+    tracing::warn!(
+        source_kind = SOURCE_KIND,
+        message_id = %message_id,
+        error = %err,
+        "permanent ingest error on http_ingest"
+    );
+    StatusCode::BAD_REQUEST
+}
+
+async fn process_http_ingest(
+    state: &HttpIngestState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<StatusCode, StatusCode> {
+    check_bearer_auth(state, headers)?;
+    check_http_content_length(headers, state.max_bytes)?;
+    let bytes = read_http_body(body, state.max_bytes).await?;
+    let envelope = build_http_envelope(headers, bytes);
+    let message_id = envelope.message_id.clone();
+
+    state
+        .handler
+        .handle(envelope)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|err| map_http_handler_error(&message_id, err))
+}
+
+async fn handle_http_ingest(
+    State(state): State<HttpIngestState>,
+    headers: HeaderMap,
+    body: Body,
+) -> StatusCode {
+    process_http_ingest(&state, &headers, body)
+        .await
+        .unwrap_or_else(std::convert::identity)
 }
 
 #[cfg(test)]

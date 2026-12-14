@@ -111,64 +111,125 @@ pub fn iso_monday_for(date_str: &str) -> String {
     date_str.to_string()
 }
 
+macro_rules! build_repo_snapshot_view {
+    (
+        $src:expr,
+        snapshot_date: $snapshot_date:expr,
+        handoff_ready: $handoff_ready:expr,
+        health_tier: $health_tier:expr,
+        strings: {
+            schema_version: $schema_version:expr,
+            captured_at: $captured_at:expr,
+            project_id: $project_id:expr,
+            repo_slot: $repo_slot:expr,
+            scope_mode: $scope_mode:expr,
+            analyzer_version: $analyzer_version:expr,
+            short_summary: $short_summary:expr,
+            findings_summary: $findings_summary:expr,
+            handoff_override_rationale: $handoff_override_rationale:expr $(,)?
+        } $(,)?
+    ) => {
+        $crate::rollup::RepoSnapshotView {
+            snapshot_date: $snapshot_date,
+            schema_version: $schema_version,
+            captured_at: $captured_at,
+            project_id: $project_id,
+            repo_slot: $repo_slot,
+            scope_mode: $scope_mode,
+            analyzer_version: $analyzer_version,
+            total_sloc: $src.total_sloc,
+            echs_score: $src.echs_score,
+            ai_friendliness_score: $src.ai_friendliness_score,
+            sqale_tdr_pct: $src.sqale_tdr_pct,
+            remediation_minutes: $src.remediation_minutes,
+            ccog_high_risk_pct: $src.ccog_high_risk_pct,
+            ccog_very_high_pct: $src.ccog_very_high_pct,
+            unit_size_high_risk_pct: $src.unit_size_high_risk_pct,
+            mccabe_high_risk_pct: $src.mccabe_high_risk_pct,
+            clone_density_pct: $src.clone_density_pct,
+            move_to_add_ratio: $src.move_to_add_ratio,
+            dead_symbol_pct: $src.dead_symbol_pct,
+            short_term_churn_14d_pct: $src.short_term_churn_14d_pct,
+            red_hotspot_count: $src.red_hotspot_count,
+            red_hotspot_sloc_pct: $src.red_hotspot_sloc_pct,
+            propagation_cost_pct: $src.propagation_cost_pct,
+            cyclic_component_count: $src.cyclic_component_count,
+            temporal_coupling_pct: $src.temporal_coupling_pct,
+            ai_authored_commit_pct: $src.ai_authored_commit_pct,
+            branch_coverage_pct: $src.branch_coverage_pct,
+            assertion_density_100loc: $src.assertion_density_100loc,
+            mutation_score_pct: $src.mutation_score_pct,
+            sast_high_per_kloc: $src.sast_high_per_kloc,
+            secrets_count: $src.secrets_count,
+            satd_per_kloc: $src.satd_per_kloc,
+            agent_stub_count: $src.agent_stub_count,
+            hallucinated_pkg_count: $src.hallucinated_pkg_count,
+            osv_vuln_count: $src.osv_vuln_count,
+            restricted_license_count: $src.restricted_license_count,
+            agent_eval_coverage_pct: $src.agent_eval_coverage_pct,
+            type_suppression_per_kloc: $src.type_suppression_per_kloc,
+            silent_failure_count: $src.silent_failure_count,
+            p50_change_size_loc: $src.p50_change_size_loc,
+            large_change_pct: $src.large_change_pct,
+            test_cochange_pct: $src.test_cochange_pct,
+            top1_author_share_90d_pct: $src.top1_author_share_90d_pct,
+            short_summary: $short_summary,
+            findings_summary: $findings_summary,
+            handoff_override: $src.handoff_override,
+            handoff_override_rationale: $handoff_override_rationale,
+            agent_claims_proven_count: $src.agent_claims_proven_count,
+            agent_claims_violated_count: $src.agent_claims_violated_count,
+            agent_tcb_violation_count: $src.agent_tcb_violation_count,
+            agent_guard_mutation_score_pct: $src.agent_guard_mutation_score_pct,
+            handoff_ready: $handoff_ready,
+            health_tier: $health_tier,
+        }
+    };
+}
+pub(crate) use build_repo_snapshot_view;
+
 impl From<&CodeHealthMetrics> for RepoSnapshotView {
     fn from(m: &CodeHealthMetrics) -> Self {
         let gate = evaluate_handoff_gate(m);
-        Self {
+        build_repo_snapshot_view!(
+            m,
             snapshot_date: snapshot_date_from_captured(&m.captured_at),
-            schema_version: m.schema_version.clone(),
-            captured_at: m.captured_at.clone(),
-            project_id: m.project_id.clone(),
-            repo_slot: m.repo_slot.clone(),
-            scope_mode: m.scope_mode.clone(),
-            analyzer_version: m.analyzer_version.clone(),
-            total_sloc: m.total_sloc,
-            echs_score: m.echs_score,
-            ai_friendliness_score: m.ai_friendliness_score,
-            sqale_tdr_pct: m.sqale_tdr_pct,
-            remediation_minutes: m.remediation_minutes,
-            ccog_high_risk_pct: m.ccog_high_risk_pct,
-            ccog_very_high_pct: m.ccog_very_high_pct,
-            unit_size_high_risk_pct: m.unit_size_high_risk_pct,
-            mccabe_high_risk_pct: m.mccabe_high_risk_pct,
-            clone_density_pct: m.clone_density_pct,
-            move_to_add_ratio: m.move_to_add_ratio,
-            dead_symbol_pct: m.dead_symbol_pct,
-            short_term_churn_14d_pct: m.short_term_churn_14d_pct,
-            red_hotspot_count: m.red_hotspot_count,
-            red_hotspot_sloc_pct: m.red_hotspot_sloc_pct,
-            propagation_cost_pct: m.propagation_cost_pct,
-            cyclic_component_count: m.cyclic_component_count,
-            temporal_coupling_pct: m.temporal_coupling_pct,
-            ai_authored_commit_pct: m.ai_authored_commit_pct,
-            branch_coverage_pct: m.branch_coverage_pct,
-            assertion_density_100loc: m.assertion_density_100loc,
-            mutation_score_pct: m.mutation_score_pct,
-            sast_high_per_kloc: m.sast_high_per_kloc,
-            secrets_count: m.secrets_count,
-            satd_per_kloc: m.satd_per_kloc,
-            agent_stub_count: m.agent_stub_count,
-            hallucinated_pkg_count: m.hallucinated_pkg_count,
-            osv_vuln_count: m.osv_vuln_count,
-            restricted_license_count: m.restricted_license_count,
-            agent_eval_coverage_pct: m.agent_eval_coverage_pct,
-            type_suppression_per_kloc: m.type_suppression_per_kloc,
-            silent_failure_count: m.silent_failure_count,
-            p50_change_size_loc: m.p50_change_size_loc,
-            large_change_pct: m.large_change_pct,
-            test_cochange_pct: m.test_cochange_pct,
-            top1_author_share_90d_pct: m.top1_author_share_90d_pct,
-            short_summary: m.short_summary.clone(),
-            findings_summary: m.findings_summary.clone(),
-            handoff_override: m.handoff_override,
-            handoff_override_rationale: m.handoff_override_rationale.clone(),
-            agent_claims_proven_count: m.agent_claims_proven_count,
-            agent_claims_violated_count: m.agent_claims_violated_count,
-            agent_tcb_violation_count: m.agent_tcb_violation_count,
-            agent_guard_mutation_score_pct: m.agent_guard_mutation_score_pct,
             handoff_ready: gate.ready,
             health_tier: health_tier_for(m.echs_score).to_string(),
-        }
+            strings: {
+                schema_version: m.schema_version.clone(),
+                captured_at: m.captured_at.clone(),
+                project_id: m.project_id.clone(),
+                repo_slot: m.repo_slot.clone(),
+                scope_mode: m.scope_mode.clone(),
+                analyzer_version: m.analyzer_version.clone(),
+                short_summary: m.short_summary.clone(),
+                findings_summary: m.findings_summary.clone(),
+                handoff_override_rationale: m.handoff_override_rationale.clone(),
+            }
+        )
+    }
+}
+
+fn insert_if_newer<'a, K: Ord>(
+    map: &mut BTreeMap<K, &'a CodeHealthMetrics>,
+    key: K,
+    candidate: &'a CodeHealthMetrics,
+) {
+    let replace = map
+        .get(&key)
+        .map_or(true, |prev| candidate.captured_at >= prev.captured_at);
+    if replace {
+        map.insert(key, candidate);
+    }
+}
+
+fn record_weekly_tier(point: &mut WeeklyPortfolioPoint, echs_score: f64) {
+    point.total_repos += 1;
+    match health_tier_for(echs_score) {
+        "healthy" => point.healthy_repos += 1,
+        "watch" => point.watch_repos += 1,
+        _ => point.at_risk_repos += 1,
     }
 }
 
@@ -177,13 +238,7 @@ pub fn latest_per_repo(raw: &[CodeHealthMetrics]) -> Vec<&CodeHealthMetrics> {
     let mut map: BTreeMap<(&str, &str), &CodeHealthMetrics> = BTreeMap::new();
     for m in raw {
         let key = (m.project_id.as_str(), m.repo_slot.as_str());
-        let replace = match map.get(&key) {
-            None => true,
-            Some(prev) => m.captured_at >= prev.captured_at,
-        };
-        if replace {
-            map.insert(key, m);
-        }
+        insert_if_newer(&mut map, key, m);
     }
     map.into_values().collect()
 }
@@ -200,13 +255,7 @@ pub fn daily_dedup_for_repo(
             continue;
         }
         let day = snapshot_date_from_captured(&m.captured_at);
-        let replace = match by_day.get(&day) {
-            None => true,
-            Some(prev) => m.captured_at >= prev.captured_at,
-        };
-        if replace {
-            by_day.insert(day, m);
-        }
+        insert_if_newer(&mut by_day, day, m);
     }
     by_day.into_values().map(RepoSnapshotView::from).collect()
 }
@@ -218,13 +267,7 @@ pub fn weekly_portfolio_trends(raw: &[CodeHealthMetrics]) -> Vec<WeeklyPortfolio
         let day = snapshot_date_from_captured(&m.captured_at);
         let week = iso_monday_for(&day);
         let key = (week, m.project_id.clone(), m.repo_slot.clone());
-        let replace = match by_week_repo.get(&key) {
-            None => true,
-            Some(prev) => m.captured_at >= prev.captured_at,
-        };
-        if replace {
-            by_week_repo.insert(key, m);
-        }
+        insert_if_newer(&mut by_week_repo, key, m);
     }
 
     let mut per_week: BTreeMap<String, WeeklyPortfolioPoint> = BTreeMap::new();
@@ -238,12 +281,7 @@ pub fn weekly_portfolio_trends(raw: &[CodeHealthMetrics]) -> Vec<WeeklyPortfolio
                 watch_repos: 0,
                 at_risk_repos: 0,
             });
-        entry.total_repos += 1;
-        match health_tier_for(m.echs_score) {
-            "healthy" => entry.healthy_repos += 1,
-            "watch" => entry.watch_repos += 1,
-            _ => entry.at_risk_repos += 1,
-        }
+        record_weekly_tier(entry, m.echs_score);
     }
     per_week.into_values().collect()
 }

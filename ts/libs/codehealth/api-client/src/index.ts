@@ -161,60 +161,77 @@ export interface HandoffGateResult {
   checks: HandoffCheck[];
 }
 
-export function evaluateHandoffGate(snapshot: RepoSnapshotView): HandoffGateResult {
-  const checks: HandoffCheck[] = [
-    {
-      id: 'echs_score',
-      label: 'ECHS Score >= 6.5',
-      passed: snapshot.echs_score >= 6.5,
-      detail: `${snapshot.echs_score.toFixed(2)} / 10.0`,
-    },
-    {
-      id: 'sqale_tdr_pct',
-      label: 'SQALE Tech Debt Ratio <= 10.0%',
-      passed: snapshot.sqale_tdr_pct <= 10.0,
-      detail: `${snapshot.sqale_tdr_pct.toFixed(2)}%`,
-    },
-    {
-      id: 'secrets_count',
-      label: 'Zero Hardcoded Secrets',
-      passed: snapshot.secrets_count === 0,
-      detail: `${snapshot.secrets_count} secret(s)`,
-    },
-    {
-      id: 'hallucinated_pkg_count',
-      label: 'Zero Hallucinated Packages',
-      passed: snapshot.hallucinated_pkg_count === 0,
-      detail: `${snapshot.hallucinated_pkg_count} package(s)`,
-    },
-    {
-      id: 'osv_vuln_count',
-      label: 'Zero Known OSV Vulnerabilities',
-      passed: snapshot.osv_vuln_count === 0,
-      detail: `${snapshot.osv_vuln_count} vuln(s)`,
-    },
-    {
-      id: 'agent_stub_count',
-      label: 'Zero Unfinished Agent Stubs',
-      passed: snapshot.agent_stub_count === 0,
-      detail: `${snapshot.agent_stub_count} stub(s)`,
-    },
-  ];
+function makeHandoffCheck(
+  id: HandoffCheck['id'],
+  label: string,
+  passed: boolean,
+  detail: string,
+): HandoffCheck {
+  return { id, label, passed, detail };
+}
 
-  if (
-    (snapshot.agent_claims_violated_count !== null &&
-      snapshot.agent_claims_violated_count !== undefined) ||
-    (snapshot.agent_tcb_violation_count !== null &&
-      snapshot.agent_tcb_violation_count !== undefined)
-  ) {
-    const violated = snapshot.agent_claims_violated_count ?? 0;
-    const tcb = snapshot.agent_tcb_violation_count ?? 0;
-    checks.push({
-      id: 'agent_verification',
-      label: 'Zero Agent Control-Flow / TCB Violations',
-      passed: violated === 0 && tcb === 0,
-      detail: `${violated} violated claim(s), ${tcb} TCB violation(s)`,
-    });
+function buildCoreHandoffChecks(snapshot: RepoSnapshotView): HandoffCheck[] {
+  return [
+    makeHandoffCheck(
+      'echs_score',
+      'ECHS Score >= 6.5',
+      snapshot.echs_score >= 6.5,
+      `${snapshot.echs_score.toFixed(2)} / 10.0`,
+    ),
+    makeHandoffCheck(
+      'sqale_tdr_pct',
+      'SQALE Tech Debt Ratio <= 10.0%',
+      snapshot.sqale_tdr_pct <= 10.0,
+      `${snapshot.sqale_tdr_pct.toFixed(2)}%`,
+    ),
+    makeHandoffCheck(
+      'secrets_count',
+      'Zero Hardcoded Secrets',
+      snapshot.secrets_count === 0,
+      `${snapshot.secrets_count} secret(s)`,
+    ),
+    makeHandoffCheck(
+      'hallucinated_pkg_count',
+      'Zero Hallucinated Packages',
+      snapshot.hallucinated_pkg_count === 0,
+      `${snapshot.hallucinated_pkg_count} package(s)`,
+    ),
+    makeHandoffCheck(
+      'osv_vuln_count',
+      'Zero Known OSV Vulnerabilities',
+      snapshot.osv_vuln_count === 0,
+      `${snapshot.osv_vuln_count} vuln(s)`,
+    ),
+    makeHandoffCheck(
+      'agent_stub_count',
+      'Zero Unfinished Agent Stubs',
+      snapshot.agent_stub_count === 0,
+      `${snapshot.agent_stub_count} stub(s)`,
+    ),
+  ];
+}
+
+function buildAgentVerificationCheck(snapshot: RepoSnapshotView): HandoffCheck | null {
+  const rawViolated = snapshot.agent_claims_violated_count;
+  const rawTcb = snapshot.agent_tcb_violation_count;
+  if (rawViolated == null && rawTcb == null) {
+    return null;
+  }
+  const violated = rawViolated ?? 0;
+  const tcb = rawTcb ?? 0;
+  return makeHandoffCheck(
+    'agent_verification',
+    'Zero Agent Control-Flow / TCB Violations',
+    violated === 0 && tcb === 0,
+    `${violated} violated claim(s), ${tcb} TCB violation(s)`,
+  );
+}
+
+export function evaluateHandoffGate(snapshot: RepoSnapshotView): HandoffGateResult {
+  const checks = buildCoreHandoffChecks(snapshot);
+  const agentCheck = buildAgentVerificationCheck(snapshot);
+  if (agentCheck) {
+    checks.push(agentCheck);
   }
 
   const allPassed = checks.every((c) => c.passed);
@@ -277,6 +294,65 @@ export function parseInlineSpans(input: string): MarkdownInlineSpan[] {
   return spans;
 }
 
+const HEADING_RE = /^(#{1,3})\s+(.*)$/;
+const BULLET_RE = /^[-*]\s+(.*)$/;
+const ORDERED_RE = /^\d+\.\s+(.*)$/;
+
+function flushParagraph(paragraphLines: string[], blocks: MarkdownBlock[]): void {
+  if (paragraphLines.length === 0) {
+    return;
+  }
+  blocks.push({
+    kind: 'paragraph',
+    spans: parseInlineSpans(paragraphLines.join(' ').trim()),
+  });
+  paragraphLines.length = 0;
+}
+
+function consumeListBlock(
+  lines: string[],
+  startIndex: number,
+  pattern: RegExp,
+  kind: 'bullet_list' | 'ordered_list',
+): { block: MarkdownBlock; nextIndex: number } {
+  const items: MarkdownInlineSpan[][] = [];
+  let idx = startIndex;
+  while (idx < lines.length) {
+    const itemMatch = pattern.exec((lines[idx] ?? '').trim());
+    if (!itemMatch) {
+      break;
+    }
+    items.push(parseInlineSpans(itemMatch[1]!.trim()));
+    idx += 1;
+  }
+  return { block: { kind, items }, nextIndex: idx };
+}
+
+function tryParseStructuredBlock(
+  lines: string[],
+  index: number,
+): { block: MarkdownBlock; nextIndex: number } | null {
+  const trimmed = (lines[index] ?? '').trim();
+  const headingMatch = HEADING_RE.exec(trimmed);
+  if (headingMatch) {
+    return {
+      block: {
+        kind: 'heading',
+        level: headingMatch[1]!.length as 1 | 2 | 3,
+        spans: parseInlineSpans(headingMatch[2]!.trim()),
+      },
+      nextIndex: index + 1,
+    };
+  }
+  if (BULLET_RE.test(trimmed)) {
+    return consumeListBlock(lines, index, BULLET_RE, 'bullet_list');
+  }
+  if (ORDERED_RE.test(trimmed)) {
+    return consumeListBlock(lines, index, ORDERED_RE, 'ordered_list');
+  }
+  return null;
+}
+
 /**
  * Parses bounded Markdown into a pure AST of headings, lists, paragraphs, and inline spans.
  * Safe for rendering with Angular `@for` / `@switch` text interpolation (never `innerHTML`).
@@ -288,74 +364,22 @@ export function parseSafeMarkdownBlocks(markdown: string): MarkdownBlock[] {
 
   const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
   const blocks: MarkdownBlock[] = [];
-  let paragraphLines: string[] = [];
-
-  const flushParagraph = (): void => {
-    if (paragraphLines.length === 0) {
-      return;
-    }
-    blocks.push({
-      kind: 'paragraph',
-      spans: parseInlineSpans(paragraphLines.join(' ').trim()),
-    });
-    paragraphLines = [];
-  };
+  const paragraphLines: string[] = [];
 
   let i = 0;
   while (i < lines.length) {
-    const rawLine = lines[i] ?? '';
-    const trimmed = rawLine.trim();
-
+    const trimmed = (lines[i] ?? '').trim();
     if (trimmed === '') {
-      flushParagraph();
+      flushParagraph(paragraphLines, blocks);
       i += 1;
       continue;
     }
 
-    const headingMatch = /^(#{1,3})\s+(.*)$/.exec(trimmed);
-    if (headingMatch) {
-      flushParagraph();
-      const level = headingMatch[1]!.length as 1 | 2 | 3;
-      blocks.push({
-        kind: 'heading',
-        level,
-        spans: parseInlineSpans(headingMatch[2]!.trim()),
-      });
-      i += 1;
-      continue;
-    }
-
-    const bulletMatch = /^[-*]\s+(.*)$/.exec(trimmed);
-    if (bulletMatch) {
-      flushParagraph();
-      const items: MarkdownInlineSpan[][] = [];
-      while (i < lines.length) {
-        const lineTrimmed = (lines[i] ?? '').trim();
-        const itemMatch = /^[-*]\s+(.*)$/.exec(lineTrimmed);
-        if (!itemMatch) {
-          break;
-        }
-        items.push(parseInlineSpans(itemMatch[1]!.trim()));
-        i += 1;
-      }
-      blocks.push({ kind: 'bullet_list', items });
-      continue;
-    }
-
-    const orderedMatch = /^\d+\.\s+(.*)$/.exec(trimmed);
-    if (orderedMatch) {
-      flushParagraph();
-      const items: MarkdownInlineSpan[][] = [];
-      while (i < lines.length) {
-        const lineTrimmed = (lines[i] ?? '').trim();
-        const itemMatch = /^\d+\.\s+(.*)$/.exec(lineTrimmed);
-        if (!itemMatch) {
-          break;
-        }
-        items.push(parseInlineSpans(itemMatch[1]!.trim()));
-        i += 1;
-      }
-      blocks.push({ kind: 'ordered_list', items });
+    const structured = tryParseStructuredBlock(lines, i);
+    if (structured) {
+      flushParagraph(paragraphLines, blocks);
+      blocks.push(structured.block);
+      i = structured.nextIndex;
       continue;
     }
 
@@ -363,7 +387,7 @@ export function parseSafeMarkdownBlocks(markdown: string): MarkdownBlock[] {
     i += 1;
   }
 
-  flushParagraph();
+  flushParagraph(paragraphLines, blocks);
   return blocks;
 }
 

@@ -199,6 +199,38 @@ impl MultiSink {
     }
 }
 
+pub(crate) fn classify_http_error(
+    prefix: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+) -> SinkError {
+    let msg = format!("{prefix} HTTP {status}: {body}");
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return SinkError::Transient(msg);
+    }
+    if status.is_client_error() {
+        return SinkError::Permanent(msg);
+    }
+    SinkError::Http(msg)
+}
+
+pub(crate) fn resolve_endpoint_override(
+    kind: &str,
+    endpoint_override: Option<String>,
+    default: impl FnOnce() -> String,
+) -> Result<String, SinkError> {
+    let Some(url) = endpoint_override else {
+        return Ok(default());
+    };
+    let trimmed = url.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(SinkError::Config(format!(
+            "{kind} endpoint_override cannot be empty when specified"
+        )));
+    }
+    Ok(trimmed)
+}
+
 fn pick_preferred_error(mut errors: Vec<SinkError>) -> SinkError {
     if let Some(pos) = errors
         .iter()
@@ -212,6 +244,144 @@ fn pick_preferred_error(mut errors: Vec<SinkError>) -> SinkError {
         .unwrap_or_else(|| SinkError::Permanent("all child sinks failed".into()))
 }
 
+fn format_remote_ids(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| ids.join(","))
+}
+
+fn build_multi_receipt(
+    kind: &'static str,
+    idempotency_key: &str,
+    ids: &[String],
+) -> PublishReceipt {
+    PublishReceipt {
+        kind,
+        idempotency_key: idempotency_key.to_string(),
+        remote_id: format_remote_ids(ids),
+    }
+}
+
+fn push_remote_id(remote_ids: &mut Vec<String>, receipt: PublishReceipt) {
+    if let Some(id) = receipt.remote_id {
+        remote_ids.push(format!("{}:{id}", receipt.kind));
+    }
+}
+
+fn collect_batch_remote_ids(per_record_ids: &mut [Vec<String>], receipts: Vec<PublishReceipt>) {
+    for (slot, receipt) in per_record_ids.iter_mut().zip(receipts) {
+        push_remote_id(slot, receipt);
+    }
+}
+
+fn build_batch_receipts(
+    kind: &'static str,
+    records: &[OutboundRecord],
+    per_record_ids: &[Vec<String>],
+) -> Vec<PublishReceipt> {
+    records
+        .iter()
+        .zip(per_record_ids)
+        .map(|(record, ids)| build_multi_receipt(kind, &record.idempotency_key, ids))
+        .collect()
+}
+
+async fn probe_child_health(sink: &dyn RecordSink) -> (bool, String) {
+    sink.check_ready().await.map_or_else(
+        |err| (false, format!("{}:error({err})", sink.kind())),
+        |h| (h.ready, format!("{}:{}({})", h.kind, h.ready, h.detail)),
+    )
+}
+
+impl MultiSink {
+    async fn publish_fail_fast(&self, record: &OutboundRecord) -> Result<PublishReceipt, SinkError> {
+        let mut remote_ids = Vec::new();
+        for sink in &self.sinks {
+            let receipt = sink.publish(record).await?;
+            push_remote_id(&mut remote_ids, receipt);
+        }
+        Ok(build_multi_receipt(
+            self.kind(),
+            &record.idempotency_key,
+            &remote_ids,
+        ))
+    }
+
+    async fn publish_best_effort(
+        &self,
+        record: &OutboundRecord,
+    ) -> Result<PublishReceipt, SinkError> {
+        let mut successes = 0usize;
+        let mut remote_ids = Vec::new();
+        let mut errors = Vec::new();
+
+        for sink in &self.sinks {
+            let Ok(receipt) = sink.publish(record).await.map_err(|err| {
+                warn!(
+                    sink_kind = sink.kind(),
+                    idempotency_key = %record.idempotency_key,
+                    error = %err,
+                    "best_effort child sink publish failed"
+                );
+                errors.push(err);
+            }) else {
+                continue;
+            };
+            successes += 1;
+            push_remote_id(&mut remote_ids, receipt);
+        }
+
+        if successes > 0 {
+            return Ok(build_multi_receipt(
+                self.kind(),
+                &record.idempotency_key,
+                &remote_ids,
+            ));
+        }
+        Err(pick_preferred_error(errors))
+    }
+
+    async fn publish_batch_fail_fast(
+        &self,
+        records: &[OutboundRecord],
+    ) -> Result<Vec<PublishReceipt>, SinkError> {
+        let mut per_record_ids: Vec<Vec<String>> = vec![Vec::new(); records.len()];
+        for sink in &self.sinks {
+            let receipts = sink.publish_batch(records).await?;
+            collect_batch_remote_ids(&mut per_record_ids, receipts);
+        }
+        Ok(build_batch_receipts(self.kind(), records, &per_record_ids))
+    }
+
+    async fn publish_batch_best_effort(
+        &self,
+        records: &[OutboundRecord],
+    ) -> Result<Vec<PublishReceipt>, SinkError> {
+        let mut successes = 0usize;
+        let mut per_record_ids: Vec<Vec<String>> = vec![Vec::new(); records.len()];
+        let mut errors = Vec::new();
+
+        for sink in &self.sinks {
+            let Ok(receipts) = sink.publish_batch(records).await.map_err(|err| {
+                warn!(
+                    sink_kind = sink.kind(),
+                    batch_size = records.len(),
+                    error = %err,
+                    "best_effort child sink publish_batch failed"
+                );
+                errors.push(err);
+            }) else {
+                continue;
+            };
+            successes += 1;
+            collect_batch_remote_ids(&mut per_record_ids, receipts);
+        }
+
+        if successes > 0 {
+            return Ok(build_batch_receipts(self.kind(), records, &per_record_ids));
+        }
+        Err(pick_preferred_error(errors))
+    }
+}
+
 #[async_trait]
 impl RecordSink for MultiSink {
     fn kind(&self) -> &'static str {
@@ -223,17 +393,9 @@ impl RecordSink for MultiSink {
         let mut details = Vec::with_capacity(self.sinks.len());
 
         for sink in &self.sinks {
-            match sink.check_ready().await {
-                Ok(h) => {
-                    if h.ready {
-                        ready_count += 1;
-                    }
-                    details.push(format!("{}:{}({})", h.kind, h.ready, h.detail));
-                }
-                Err(err) => {
-                    details.push(format!("{}:error({err})", sink.kind()));
-                }
-            }
+            let (is_ready, detail) = probe_child_health(sink.as_ref()).await;
+            ready_count += usize::from(is_ready);
+            details.push(detail);
         }
 
         let ready = match self.mode {
@@ -250,63 +412,8 @@ impl RecordSink for MultiSink {
 
     async fn publish(&self, record: &OutboundRecord) -> Result<PublishReceipt, SinkError> {
         match self.mode {
-            MultiSinkMode::FailFast => {
-                let mut remote_ids = Vec::new();
-                for sink in &self.sinks {
-                    let receipt = sink.publish(record).await?;
-                    if let Some(id) = receipt.remote_id {
-                        remote_ids.push(format!("{}:{id}", receipt.kind));
-                    }
-                }
-                Ok(PublishReceipt {
-                    kind: self.kind(),
-                    idempotency_key: record.idempotency_key.clone(),
-                    remote_id: if remote_ids.is_empty() {
-                        None
-                    } else {
-                        Some(remote_ids.join(","))
-                    },
-                })
-            }
-            MultiSinkMode::BestEffort => {
-                let mut successes = 0usize;
-                let mut remote_ids = Vec::new();
-                let mut errors = Vec::new();
-
-                for sink in &self.sinks {
-                    match sink.publish(record).await {
-                        Ok(receipt) => {
-                            successes += 1;
-                            if let Some(id) = receipt.remote_id {
-                                remote_ids.push(format!("{}:{id}", receipt.kind));
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                sink_kind = sink.kind(),
-                                idempotency_key = %record.idempotency_key,
-                                error = %err,
-                                "best_effort child sink publish failed"
-                            );
-                            errors.push(err);
-                        }
-                    }
-                }
-
-                if successes > 0 {
-                    Ok(PublishReceipt {
-                        kind: self.kind(),
-                        idempotency_key: record.idempotency_key.clone(),
-                        remote_id: if remote_ids.is_empty() {
-                            None
-                        } else {
-                            Some(remote_ids.join(","))
-                        },
-                    })
-                } else {
-                    Err(pick_preferred_error(errors))
-                }
-            }
+            MultiSinkMode::FailFast => self.publish_fail_fast(record).await,
+            MultiSinkMode::BestEffort => self.publish_best_effort(record).await,
         }
     }
 
@@ -319,86 +426,13 @@ impl RecordSink for MultiSink {
         }
 
         match self.mode {
-            MultiSinkMode::FailFast => {
-                let mut per_record_ids: Vec<Vec<String>> = vec![Vec::new(); records.len()];
-                for sink in &self.sinks {
-                    let receipts = sink.publish_batch(records).await?;
-                    for (idx, receipt) in receipts.into_iter().enumerate() {
-                        if let Some(id) = receipt.remote_id {
-                            if let Some(slot) = per_record_ids.get_mut(idx) {
-                                slot.push(format!("{}:{id}", receipt.kind));
-                            }
-                        }
-                    }
-                }
-
-                Ok(records
-                    .iter()
-                    .zip(per_record_ids)
-                    .map(|(record, ids)| PublishReceipt {
-                        kind: self.kind(),
-                        idempotency_key: record.idempotency_key.clone(),
-                        remote_id: if ids.is_empty() {
-                            None
-                        } else {
-                            Some(ids.join(","))
-                        },
-                    })
-                    .collect())
-            }
-            MultiSinkMode::BestEffort => {
-                let mut successes = 0usize;
-                let mut per_record_ids: Vec<Vec<String>> = vec![Vec::new(); records.len()];
-                let mut errors = Vec::new();
-
-                for sink in &self.sinks {
-                    match sink.publish_batch(records).await {
-                        Ok(receipts) => {
-                            successes += 1;
-                            for (idx, receipt) in receipts.into_iter().enumerate() {
-                                if let Some(id) = receipt.remote_id {
-                                    if let Some(slot) = per_record_ids.get_mut(idx) {
-                                        slot.push(format!("{}:{id}", receipt.kind));
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                sink_kind = sink.kind(),
-                                batch_size = records.len(),
-                                error = %err,
-                                "best_effort child sink publish_batch failed"
-                            );
-                            errors.push(err);
-                        }
-                    }
-                }
-
-                if successes > 0 {
-                    Ok(records
-                        .iter()
-                        .zip(per_record_ids)
-                        .map(|(record, ids)| PublishReceipt {
-                            kind: self.kind(),
-                            idempotency_key: record.idempotency_key.clone(),
-                            remote_id: if ids.is_empty() {
-                                None
-                            } else {
-                                Some(ids.join(","))
-                            },
-                        })
-                        .collect())
-                } else {
-                    Err(pick_preferred_error(errors))
-                }
-            }
+            MultiSinkMode::FailFast => self.publish_batch_fail_fast(records).await,
+            MultiSinkMode::BestEffort => self.publish_batch_best_effort(records).await,
         }
     }
 }
 
-/// Constructs a boxed [`RecordSink`] from a declarative [`SinkConfig`].
-pub fn build_sink(config: &SinkConfig) -> Result<Arc<dyn RecordSink>, SinkError> {
+fn build_network_sink(config: &SinkConfig) -> Result<Arc<dyn RecordSink>, SinkError> {
     match config {
         SinkConfig::Bigquery {
             project_id,
@@ -437,15 +471,28 @@ pub fn build_sink(config: &SinkConfig) -> Result<Arc<dyn RecordSink>, SinkError>
             *timeout_seconds,
             *max_retries,
         )?)),
+        _ => Err(SinkError::Config("unexpected non-network sink config".into())),
+    }
+}
+
+fn build_local_sink(config: &SinkConfig) -> Result<Arc<dyn RecordSink>, SinkError> {
+    match config {
         SinkConfig::File { path } => Ok(Arc::new(FileSink::new(path)?)),
         SinkConfig::Stdout => Ok(Arc::new(StdoutSink::new())),
-        SinkConfig::Multi { mode, sinks } => {
-            let mut children = Vec::with_capacity(sinks.len());
-            for child in sinks {
-                children.push(build_sink(child)?);
-            }
-            Ok(Arc::new(MultiSink::new(*mode, children)?))
-        }
+        _ => Err(SinkError::Config("unexpected non-local sink config".into())),
+    }
+}
+
+fn build_multi_sink(
+    mode: MultiSinkMode,
+    sinks: &[SinkConfig],
+) -> Result<Arc<dyn RecordSink>, SinkError> {
+    let children = sinks.iter().map(build_sink).collect::<Result<Vec<_>, _>>()?;
+    Ok(Arc::new(MultiSink::new(mode, children)?))
+}
+
+fn build_extension_sink(config: &SinkConfig) -> Result<Arc<dyn RecordSink>, SinkError> {
+    match config {
         SinkConfig::Db {
             driver,
             dsn_env,
@@ -464,6 +511,19 @@ pub fn build_sink(config: &SinkConfig) -> Result<Arc<dyn RecordSink>, SinkError>
             sasl_username_env.as_deref(),
             sasl_password_env.as_deref(),
         ),
+        _ => Err(SinkError::Config("unexpected non-extension sink config".into())),
+    }
+}
+
+/// Constructs a boxed [`RecordSink`] from a declarative [`SinkConfig`].
+pub fn build_sink(config: &SinkConfig) -> Result<Arc<dyn RecordSink>, SinkError> {
+    match config {
+        SinkConfig::Bigquery { .. } | SinkConfig::Pubsub { .. } | SinkConfig::Http { .. } => {
+            build_network_sink(config)
+        }
+        SinkConfig::File { .. } | SinkConfig::Stdout => build_local_sink(config),
+        SinkConfig::Multi { mode, sinks } => build_multi_sink(*mode, sinks),
+        SinkConfig::Db { .. } | SinkConfig::Kafka { .. } => build_extension_sink(config),
     }
 }
 

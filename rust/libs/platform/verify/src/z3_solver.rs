@@ -1,6 +1,6 @@
-use crate::petri_ir::{PetriNetIr, sanitize_ident};
+use crate::petri_ir::{PetriNetIr, Transition, sanitize_ident};
 use crate::receipt::{ProvenClaim, ViolatedClaim};
-use crate::spec::ControlFlowSpec;
+use crate::spec::{ControlFlowSpec, LoopBoundSpec, SideEffectSpec};
 use crate::z3_ffi::{SmtOutcome, check_smt2, z3_version_string};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -16,11 +16,35 @@ pub struct SolverReport {
     pub assumed: Vec<String>,
 }
 
+struct BmcClaimMeta<'a> {
+    claim: String,
+    solver: &'a str,
+    depth: usize,
+    proven_scope: String,
+    violation_reason: String,
+}
+
 /// Runs embedded Z3 verification (P-invariants + k-bounded model checking) over a `PetriNetIr`.
 pub fn verify_petri_net(ir: &PetriNetIr, spec: &ControlFlowSpec) -> SolverReport {
     let solver_ver = z3_version_string();
     let mut report = SolverReport::default();
 
+    record_static_violations(ir, &mut report);
+    if ir.places.is_empty() || ir.transitions.is_empty() {
+        return report;
+    }
+
+    check_single_turn_in_flight(ir, spec, &solver_ver, &mut report);
+    check_router_fallbacks(ir, spec, &solver_ver, &mut report);
+    check_bounded_loops(ir, spec, &solver_ver, &mut report);
+    check_side_effects(ir, spec, &solver_ver, &mut report);
+    check_shared_state_races(ir, spec, &solver_ver, &mut report);
+    check_deadlock_freedom(ir, spec, &solver_ver, &mut report);
+
+    report
+}
+
+fn record_static_violations(ir: &PetriNetIr, report: &mut SolverReport) {
     for (claim, reason) in &ir.static_violations {
         report.violated.push(ViolatedClaim {
             claim: claim.clone(),
@@ -28,370 +52,440 @@ pub fn verify_petri_net(ir: &PetriNetIr, spec: &ControlFlowSpec) -> SolverReport
             counterexample_trace: Vec::new(),
         });
     }
-
-    if ir.places.is_empty() || ir.transitions.is_empty() {
-        return report;
-    }
-
-    // 1. G1: Single turn in flight (when active_turns place is modeled)
-    if spec.defaults.single_turn_in_flight && ir.places.iter().any(|p| p.id == "active_turns") {
-        let claim = "single_turn_in_flight";
-        if try_prove_place_bound_p_invariant(ir, "active_turns", 1) {
-            report.proven.push(ProvenClaim {
-                claim: claim.to_string(),
-                solver: solver_ver.clone(),
-                method: "p_invariant".to_string(),
-                scope: "unbounded reachable markings".to_string(),
-            });
-        } else {
-            match bmc_check_place_exceeds(ir, "active_turns", 1, DEFAULT_BMC_DEPTH) {
-                Ok(None) => report.proven.push(ProvenClaim {
-                    claim: claim.to_string(),
-                    solver: solver_ver.clone(),
-                    method: format!("bmc(k={DEFAULT_BMC_DEPTH})"),
-                    scope: format!("bounded depth k={DEFAULT_BMC_DEPTH}"),
-                }),
-                Ok(Some(trace)) => report.violated.push(ViolatedClaim {
-                    claim: claim.to_string(),
-                    reason: "active_turns exceeds 1 concurrently".to_string(),
-                    counterexample_trace: trace,
-                }),
-                Err(err) => report.unverified.push(format!("{claim}: {err}")),
-            }
-        }
-    }
-
-    // 2. G3: Exhaustive routing (every LLM router / conditional edge handles unknown routes)
-    if spec.defaults.require_unknown_route_fallback && !ir.routers.is_empty() {
-        for router in &ir.routers {
-            let claim = format!("unknown_route_fallback:{}", router.name);
-            if router.has_unknown_fallback {
-                report.proven.push(ProvenClaim {
-                    claim,
-                    solver: solver_ver.clone(),
-                    method: "static_dsm".to_string(),
-                    scope: format!("router {} ({} routes + _unknown)", router.name, router.routes.len()),
-                });
-            } else {
-                report.violated.push(ViolatedClaim {
-                    claim,
-                    reason: format!(
-                        "router '{}' does not handle unknown LLM route values",
-                        router.name
-                    ),
-                    counterexample_trace: vec![format!("route:{} -> _unknown (unhandled)", router.name)],
-                });
-            }
-        }
-    }
-
-    // 3. G2: Bounded loops
-    for loop_spec in &spec.loops {
-        let matching_indices: Vec<usize> = ir
-            .transitions
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                t.loop_target.as_deref() == Some(loop_spec.target.as_str())
-                    || t.id == loop_spec.target
-                    || t.label == loop_spec.target
-            })
-            .map(|(i, _)| i)
-            .collect();
-
-        if matching_indices.is_empty() {
-            report.unverified.push(format!(
-                "loop '{}' target '{}' not found in extracted Petri IR",
-                loop_spec.name, loop_spec.target
-            ));
-            continue;
-        }
-
-        let depth = (loop_spec.max_iterations as usize * 3 + 6).max(DEFAULT_BMC_DEPTH);
-        if try_prove_firing_count_p_invariant(ir, &matching_indices, loop_spec.max_iterations) {
-            report.proven.push(ProvenClaim {
-                claim: loop_spec.name.clone(),
-                solver: solver_ver.clone(),
-                method: "p_invariant".to_string(),
-                scope: format!(
-                    "target={}, max_iterations={} (unbounded)",
-                    loop_spec.target, loop_spec.max_iterations
-                ),
-            });
-        } else {
-            match bmc_check_firing_count_exceeds(
-                ir,
-                &matching_indices,
-                loop_spec.max_iterations,
-                depth,
-            ) {
-                Ok(None) => report.proven.push(ProvenClaim {
-                    claim: loop_spec.name.clone(),
-                    solver: solver_ver.clone(),
-                    method: format!("bmc(k={depth})"),
-                    scope: format!(
-                        "target={}, max_iterations={}",
-                        loop_spec.target, loop_spec.max_iterations
-                    ),
-                }),
-                Ok(Some(trace)) => report.violated.push(ViolatedClaim {
-                    claim: loop_spec.name.clone(),
-                    reason: format!(
-                        "loop '{}' can exceed max_iterations={}",
-                        loop_spec.target, loop_spec.max_iterations
-                    ),
-                    counterexample_trace: trace,
-                }),
-                Err(err) => report.unverified.push(format!("{}: {err}", loop_spec.name)),
-            }
-        }
-    }
-
-    // 4. G4: At-most-once side effects & preceded_by ordering
-    for se in &spec.side_effects {
-        let matching_indices: Vec<usize> = ir
-            .transitions
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                t.tool.as_deref() == Some(se.tool.as_str())
-                    || t.id == se.tool
-                    || t.label == se.tool
-            })
-            .map(|(i, _)| i)
-            .collect();
-
-        if matching_indices.is_empty() {
-            report.unverified.push(format!(
-                "side_effect '{}' tool '{}' not found in extracted Petri IR",
-                se.name, se.tool
-            ));
-            continue;
-        }
-
-        let has_assumed_guard = matching_indices
-            .iter()
-            .any(|&idx| ir.transitions[idx].is_assumed_guard);
-
-        let proved_unbounded =
-            try_prove_firing_count_p_invariant(ir, &matching_indices, se.max_executions_per_turn);
-
-        if proved_unbounded {
-            let scope = if has_assumed_guard {
-                format!(
-                    "tool={}, max={} (via assumed guard/axiom)",
-                    se.tool, se.max_executions_per_turn
-                )
-            } else {
-                format!(
-                    "tool={}, max={} (structural permit/DAG)",
-                    se.tool, se.max_executions_per_turn
-                )
-            };
-            if has_assumed_guard {
-                report.assumed.push(format!(
-                    "{}: bounded <= {} relying on assumed guard",
-                    se.name, se.max_executions_per_turn
-                ));
-            }
-            report.proven.push(ProvenClaim {
-                claim: se.name.clone(),
-                solver: solver_ver.clone(),
-                method: "p_invariant".to_string(),
-                scope,
-            });
-        } else {
-            match bmc_check_firing_count_exceeds(
-                ir,
-                &matching_indices,
-                se.max_executions_per_turn,
-                DEFAULT_BMC_DEPTH,
-            ) {
-                Ok(None) => report.proven.push(ProvenClaim {
-                    claim: se.name.clone(),
-                    solver: solver_ver.clone(),
-                    method: format!("bmc(k={DEFAULT_BMC_DEPTH})"),
-                    scope: format!("tool={}, max={}", se.tool, se.max_executions_per_turn),
-                }),
-                Ok(Some(trace)) => report.violated.push(ViolatedClaim {
-                    claim: se.name.clone(),
-                    reason: format!(
-                        "irreversible tool '{}' can fire more than {} time(s) per turn",
-                        se.tool, se.max_executions_per_turn
-                    ),
-                    counterexample_trace: trace,
-                }),
-                Err(err) => report.unverified.push(format!("{}: {err}", se.name)),
-            }
-        }
-
-        // Check preceded_by ordering constraints
-        for prereq in &se.preceded_by {
-            let prereq_indices: Vec<usize> = ir
-                .transitions
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| {
-                    t.id == *prereq
-                        || t.label == *prereq
-                        || t.tool.as_deref() == Some(prereq.as_str())
-                })
-                .map(|(i, _)| i)
-                .collect();
-            let ord_claim = format!("{}:preceded_by:{}", se.name, prereq);
-            if prereq_indices.is_empty() {
-                report.violated.push(ViolatedClaim {
-                    claim: ord_claim,
-                    reason: format!(
-                        "required prerequisite '{}' for tool '{}' is absent from workflow graph",
-                        prereq, se.tool
-                    ),
-                    counterexample_trace: vec![format!("missing prerequisite: {prereq}")],
-                });
-                continue;
-            }
-
-            match bmc_check_precedence_violated(
-                ir,
-                &matching_indices,
-                &prereq_indices,
-                DEFAULT_BMC_DEPTH,
-            ) {
-                Ok(None) => report.proven.push(ProvenClaim {
-                    claim: ord_claim,
-                    solver: solver_ver.clone(),
-                    method: format!("bmc(k={DEFAULT_BMC_DEPTH})"),
-                    scope: format!("{} precedes {}", prereq, se.tool),
-                }),
-                Ok(Some(trace)) => report.violated.push(ViolatedClaim {
-                    claim: ord_claim,
-                    reason: format!(
-                        "tool '{}' can execute without prerequisite '{}' firing first",
-                        se.tool, prereq
-                    ),
-                    counterexample_trace: trace,
-                }),
-                Err(err) => report.unverified.push(format!("{ord_claim}: {err}")),
-            }
-        }
-    }
-
-    // 5. Shared-state parallel write-race freedom
-    if spec.defaults.forbid_shared_state_races {
-        let mut writers_by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (ti, t) in ir.transitions.iter().enumerate() {
-            for w in &t.state_writes {
-                if !w.commutative_reducer {
-                    writers_by_key.entry(w.key.clone()).or_default().push(ti);
-                }
-            }
-        }
-        let mut checked_any = false;
-        let mut race_found = false;
-        for (key, writers) in writers_by_key {
-            if writers.len() < 2 {
-                continue;
-            }
-            checked_any = true;
-            for i in 0..writers.len() {
-                for j in (i + 1)..writers.len() {
-                    let a = writers[i];
-                    let b = writers[j];
-                    match bmc_check_concurrently_enabled(ir, a, b, DEFAULT_BMC_DEPTH) {
-                        Ok(Some(trace)) => {
-                            race_found = true;
-                            report.violated.push(ViolatedClaim {
-                                claim: format!("shared_state_race:{key}"),
-                                reason: format!(
-                                    "parallel transitions '{}' and '{}' both write non-commutative state key '{}'",
-                                    ir.transitions[a].id, ir.transitions[b].id, key
-                                ),
-                                counterexample_trace: trace,
-                            });
-                        }
-                        Ok(None) => {}
-                        Err(err) => report
-                            .unverified
-                            .push(format!("shared_state_race:{key}: {err}")),
-                    }
-                }
-            }
-        }
-        if checked_any && !race_found {
-            report.proven.push(ProvenClaim {
-                claim: "forbid_shared_state_races".to_string(),
-                solver: solver_ver.clone(),
-                method: format!("bmc(k={DEFAULT_BMC_DEPTH})"),
-                scope: "all parallel non-commutative state key writes".to_string(),
-            });
-        }
-    }
-
-    // 6. Deadlock freedom (only when terminal places are explicitly declared)
-    if spec.defaults.deadlock_free && ir.places.iter().any(|p| p.is_terminal) {
-        let claim = "deadlock_free";
-        match bmc_check_deadlock(ir, DEFAULT_BMC_DEPTH) {
-            Ok(None) => report.proven.push(ProvenClaim {
-                claim: claim.to_string(),
-                solver: solver_ver,
-                method: format!("bmc(k={DEFAULT_BMC_DEPTH})"),
-                scope: "no non-terminal deadlocked marking reachable".to_string(),
-            }),
-            Ok(Some(trace)) => report.violated.push(ViolatedClaim {
-                claim: claim.to_string(),
-                reason: "reachable non-terminal marking has no enabled transition".to_string(),
-                counterexample_trace: trace,
-            }),
-            Err(err) => report.unverified.push(format!("{claim}: {err}")),
-        }
-    }
-
-    report
 }
 
-/// Unbounded P-invariant proof via Z3:
-/// Finds integer place weights `w_p >= 0` such that `w(target_place) >= 1`,
-/// for every transition `t`, `sum_p w_p * (out(p,t) - in(p,t)) <= 0`,
-/// and `sum_p w_p * M0(p) <= max_bound`.
-/// If SAT, then for ALL reachable markings `M`, `M(target_place) <= w · M <= w · M0 <= max_bound`!
-fn try_prove_place_bound_p_invariant(ir: &PetriNetIr, target_place: &str, max_bound: u32) -> bool {
-    let mut smt = String::from("(set-logic QF_LIA)\n");
-    let p_idx = ir.place_index();
-    let Some(&target_i) = p_idx.get(target_place) else {
-        return false;
-    };
+fn record_bmc_outcome(
+    meta: BmcClaimMeta<'_>,
+    outcome: Result<Option<Vec<String>>, String>,
+    report: &mut SolverReport,
+) {
+    match outcome {
+        Ok(None) => report.proven.push(ProvenClaim {
+            claim: meta.claim,
+            solver: meta.solver.to_string(),
+            method: format!("bmc(k={})", meta.depth),
+            scope: meta.proven_scope,
+        }),
+        Ok(Some(trace)) => report.violated.push(ViolatedClaim {
+            claim: meta.claim,
+            reason: meta.violation_reason,
+            counterexample_trace: trace,
+        }),
+        Err(err) => report.unverified.push(format!("{}: {err}", meta.claim)),
+    }
+}
 
-    for i in 0..ir.places.len() {
+fn check_single_turn_in_flight(
+    ir: &PetriNetIr,
+    spec: &ControlFlowSpec,
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    if !spec.defaults.single_turn_in_flight || !ir.places.iter().any(|p| p.id == "active_turns") {
+        return;
+    }
+    let claim = "single_turn_in_flight";
+    if try_prove_place_bound_p_invariant(ir, "active_turns", 1) {
+        report.proven.push(ProvenClaim {
+            claim: claim.to_string(),
+            solver: solver_ver.to_string(),
+            method: "p_invariant".to_string(),
+            scope: "unbounded reachable markings".to_string(),
+        });
+        return;
+    }
+    let outcome = bmc_check_place_exceeds(ir, "active_turns", 1, DEFAULT_BMC_DEPTH);
+    record_bmc_outcome(
+        BmcClaimMeta {
+            claim: claim.to_string(),
+            solver: solver_ver,
+            depth: DEFAULT_BMC_DEPTH,
+            proven_scope: format!("bounded depth k={DEFAULT_BMC_DEPTH}"),
+            violation_reason: "active_turns exceeds 1 concurrently".to_string(),
+        },
+        outcome,
+        report,
+    );
+}
+
+fn check_router_fallbacks(
+    ir: &PetriNetIr,
+    spec: &ControlFlowSpec,
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    if !spec.defaults.require_unknown_route_fallback {
+        return;
+    }
+    for router in &ir.routers {
+        let claim = format!("unknown_route_fallback:{}", router.name);
+        if router.has_unknown_fallback {
+            report.proven.push(ProvenClaim {
+                claim,
+                solver: solver_ver.to_string(),
+                method: "static_dsm".to_string(),
+                scope: format!("router {} ({} routes + _unknown)", router.name, router.routes.len()),
+            });
+        } else {
+            report.violated.push(ViolatedClaim {
+                claim,
+                reason: format!(
+                    "router '{}' does not handle unknown LLM route values",
+                    router.name
+                ),
+                counterexample_trace: vec![format!("route:{} -> _unknown (unhandled)", router.name)],
+            });
+        }
+    }
+}
+
+fn check_bounded_loops(
+    ir: &PetriNetIr,
+    spec: &ControlFlowSpec,
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    for loop_spec in &spec.loops {
+        check_single_loop(ir, loop_spec, solver_ver, report);
+    }
+}
+
+fn check_single_loop(
+    ir: &PetriNetIr,
+    loop_spec: &LoopBoundSpec,
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    let matching = find_loop_transitions(ir, &loop_spec.target);
+    if matching.is_empty() {
+        report.unverified.push(format!(
+            "loop '{}' target '{}' not found in extracted Petri IR",
+            loop_spec.name, loop_spec.target
+        ));
+        return;
+    }
+
+    let scope = format!("target={}, max_iterations={}", loop_spec.target, loop_spec.max_iterations);
+    if try_prove_firing_count_p_invariant(ir, &matching, loop_spec.max_iterations) {
+        report.proven.push(ProvenClaim {
+            claim: loop_spec.name.clone(),
+            solver: solver_ver.to_string(),
+            method: "p_invariant".to_string(),
+            scope: format!("{scope} (unbounded)"),
+        });
+        return;
+    }
+
+    let depth = (loop_spec.max_iterations as usize * 3 + 6).max(DEFAULT_BMC_DEPTH);
+    let outcome = bmc_check_firing_count_exceeds(ir, &matching, loop_spec.max_iterations, depth);
+    record_bmc_outcome(
+        BmcClaimMeta {
+            claim: loop_spec.name.clone(),
+            solver: solver_ver,
+            depth,
+            proven_scope: scope,
+            violation_reason: format!(
+                "loop '{}' can exceed max_iterations={}",
+                loop_spec.target, loop_spec.max_iterations
+            ),
+        },
+        outcome,
+        report,
+    );
+}
+
+fn find_loop_transitions(ir: &PetriNetIr, target: &str) -> Vec<usize> {
+    ir.transitions
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.loop_target.as_deref() == Some(target) || t.id == target || t.label == target
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn find_tool_transitions(ir: &PetriNetIr, name: &str) -> Vec<usize> {
+    ir.transitions
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.tool.as_deref() == Some(name) || t.id == name || t.label == name)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn check_side_effects(
+    ir: &PetriNetIr,
+    spec: &ControlFlowSpec,
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    for se in &spec.side_effects {
+        check_single_side_effect(ir, se, solver_ver, report);
+    }
+}
+
+fn check_single_side_effect(
+    ir: &PetriNetIr,
+    se: &SideEffectSpec,
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    let matching = find_tool_transitions(ir, &se.tool);
+    if matching.is_empty() {
+        report.unverified.push(format!(
+            "side_effect '{}' tool '{}' not found in extracted Petri IR",
+            se.name, se.tool
+        ));
+        return;
+    }
+
+    check_side_effect_bound(ir, se, &matching, solver_ver, report);
+    for prereq in &se.preceded_by {
+        check_side_effect_precedence(ir, se, prereq, &matching, solver_ver, report);
+    }
+}
+
+fn check_side_effect_bound(
+    ir: &PetriNetIr,
+    se: &SideEffectSpec,
+    matching: &[usize],
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    if try_prove_firing_count_p_invariant(ir, matching, se.max_executions_per_turn) {
+        record_side_effect_p_invariant(ir, se, matching, solver_ver, report);
+        return;
+    }
+    let outcome =
+        bmc_check_firing_count_exceeds(ir, matching, se.max_executions_per_turn, DEFAULT_BMC_DEPTH);
+    record_bmc_outcome(
+        BmcClaimMeta {
+            claim: se.name.clone(),
+            solver: solver_ver,
+            depth: DEFAULT_BMC_DEPTH,
+            proven_scope: format!("tool={}, max={}", se.tool, se.max_executions_per_turn),
+            violation_reason: format!(
+                "irreversible tool '{}' can fire more than {} time(s) per turn",
+                se.tool, se.max_executions_per_turn
+            ),
+        },
+        outcome,
+        report,
+    );
+}
+
+fn record_side_effect_p_invariant(
+    ir: &PetriNetIr,
+    se: &SideEffectSpec,
+    matching: &[usize],
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    let has_assumed_guard = matching
+        .iter()
+        .any(|&idx| ir.transitions[idx].is_assumed_guard);
+    let qualifier = if has_assumed_guard {
+        "via assumed guard/axiom"
+    } else {
+        "structural permit/DAG"
+    };
+    if has_assumed_guard {
+        report.assumed.push(format!(
+            "{}: bounded <= {} relying on assumed guard",
+            se.name, se.max_executions_per_turn
+        ));
+    }
+    report.proven.push(ProvenClaim {
+        claim: se.name.clone(),
+        solver: solver_ver.to_string(),
+        method: "p_invariant".to_string(),
+        scope: format!(
+            "tool={}, max={} ({qualifier})",
+            se.tool, se.max_executions_per_turn
+        ),
+    });
+}
+
+fn check_side_effect_precedence(
+    ir: &PetriNetIr,
+    se: &SideEffectSpec,
+    prereq: &str,
+    matching: &[usize],
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    let prereq_indices = find_tool_transitions(ir, prereq);
+    let ord_claim = format!("{}:preceded_by:{}", se.name, prereq);
+    if prereq_indices.is_empty() {
+        report.violated.push(ViolatedClaim {
+            claim: ord_claim,
+            reason: format!(
+                "required prerequisite '{}' for tool '{}' is absent from workflow graph",
+                prereq, se.tool
+            ),
+            counterexample_trace: vec![format!("missing prerequisite: {prereq}")],
+        });
+        return;
+    }
+
+    let outcome =
+        bmc_check_precedence_violated(ir, matching, &prereq_indices, DEFAULT_BMC_DEPTH);
+    record_bmc_outcome(
+        BmcClaimMeta {
+            claim: ord_claim,
+            solver: solver_ver,
+            depth: DEFAULT_BMC_DEPTH,
+            proven_scope: format!("{} precedes {}", prereq, se.tool),
+            violation_reason: format!(
+                "tool '{}' can execute without prerequisite '{}' firing first",
+                se.tool, prereq
+            ),
+        },
+        outcome,
+        report,
+    );
+}
+
+fn check_shared_state_races(
+    ir: &PetriNetIr,
+    spec: &ControlFlowSpec,
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    if !spec.defaults.forbid_shared_state_races {
+        return;
+    }
+    let writers_by_key = collect_non_commutative_writers(ir);
+    let mut checked_any = false;
+    let mut race_found = false;
+    for (key, writers) in writers_by_key {
+        if writers.len() < 2 {
+            continue;
+        }
+        checked_any = true;
+        if check_key_writer_pairs(ir, &key, &writers, report) {
+            race_found = true;
+        }
+    }
+    if checked_any && !race_found {
+        report.proven.push(ProvenClaim {
+            claim: "forbid_shared_state_races".to_string(),
+            solver: solver_ver.to_string(),
+            method: format!("bmc(k={DEFAULT_BMC_DEPTH})"),
+            scope: "all parallel non-commutative state key writes".to_string(),
+        });
+    }
+}
+
+fn collect_non_commutative_writers(ir: &PetriNetIr) -> BTreeMap<String, Vec<usize>> {
+    let mut writers_by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (ti, t) in ir.transitions.iter().enumerate() {
+        for w in &t.state_writes {
+            if !w.commutative_reducer {
+                writers_by_key.entry(w.key.clone()).or_default().push(ti);
+            }
+        }
+    }
+    writers_by_key
+}
+
+fn check_key_writer_pairs(
+    ir: &PetriNetIr,
+    key: &str,
+    writers: &[usize],
+    report: &mut SolverReport,
+) -> bool {
+    let mut race_found = false;
+    for i in 0..writers.len() {
+        for &b in &writers[(i + 1)..] {
+            if check_writer_pair(ir, key, writers[i], b, report) {
+                race_found = true;
+            }
+        }
+    }
+    race_found
+}
+
+fn check_writer_pair(
+    ir: &PetriNetIr,
+    key: &str,
+    a: usize,
+    b: usize,
+    report: &mut SolverReport,
+) -> bool {
+    match bmc_check_concurrently_enabled(ir, a, b, DEFAULT_BMC_DEPTH) {
+        Ok(Some(trace)) => {
+            report.violated.push(ViolatedClaim {
+                claim: format!("shared_state_race:{key}"),
+                reason: format!(
+                    "parallel transitions '{}' and '{}' both write non-commutative state key '{}'",
+                    ir.transitions[a].id, ir.transitions[b].id, key
+                ),
+                counterexample_trace: trace,
+            });
+            true
+        }
+        Ok(None) => false,
+        Err(err) => {
+            report
+                .unverified
+                .push(format!("shared_state_race:{key}: {err}"));
+            false
+        }
+    }
+}
+
+fn check_deadlock_freedom(
+    ir: &PetriNetIr,
+    spec: &ControlFlowSpec,
+    solver_ver: &str,
+    report: &mut SolverReport,
+) {
+    if !spec.defaults.deadlock_free || !ir.places.iter().any(|p| p.is_terminal) {
+        return;
+    }
+    let outcome = bmc_check_deadlock(ir, DEFAULT_BMC_DEPTH);
+    record_bmc_outcome(
+        BmcClaimMeta {
+            claim: "deadlock_free".to_string(),
+            solver: solver_ver,
+            depth: DEFAULT_BMC_DEPTH,
+            proven_scope: "no non-terminal deadlocked marking reachable".to_string(),
+            violation_reason: "reachable non-terminal marking has no enabled transition".to_string(),
+        },
+        outcome,
+        report,
+    );
+}
+
+fn declare_weight_vars(smt: &mut String, place_count: usize) {
+    for i in 0..place_count {
         let _ = writeln!(smt, "(declare-const w_{i} Int)");
         let _ = writeln!(smt, "(assert (>= w_{i} 0))");
     }
-    let _ = writeln!(smt, "(assert (>= w_{target_i} 1))");
+}
 
-    for t in &ir.transitions {
-        let mut delta: BTreeMap<usize, i64> = BTreeMap::new();
-        for (p, w) in &t.inputs {
-            if let Some(&i) = p_idx.get(p) {
-                *delta.entry(i).or_default() -= *w as i64;
-            }
-        }
-        for (p, w) in &t.outputs {
-            if let Some(&i) = p_idx.get(p) {
-                *delta.entry(i).or_default() += *w as i64;
-            }
-        }
-        if delta.is_empty() {
-            continue;
-        }
-        let terms: Vec<String> = delta
-            .into_iter()
-            .filter(|(_, d)| *d != 0)
-            .map(|(i, d)| format!("(* {} w_{i})", fmt_int(d)))
-            .collect();
-        if !terms.is_empty() {
-            let _ = writeln!(smt, "(assert (<= (+ 0 {}) 0))", terms.join(" "));
+fn transition_delta_terms(t: &Transition, p_idx: &BTreeMap<String, usize>) -> Vec<String> {
+    let mut delta: BTreeMap<usize, i64> = BTreeMap::new();
+    for (p, w) in &t.inputs {
+        if let Some(&i) = p_idx.get(p) {
+            *delta.entry(i).or_default() -= *w as i64;
         }
     }
+    for (p, w) in &t.outputs {
+        if let Some(&i) = p_idx.get(p) {
+            *delta.entry(i).or_default() += *w as i64;
+        }
+    }
+    delta
+        .into_iter()
+        .filter(|(_, d)| *d != 0)
+        .map(|(i, d)| format!("(* {} w_{i})", fmt_int(d)))
+        .collect()
+}
 
+fn assert_initial_marking_bound(smt: &mut String, ir: &PetriNetIr, max_bound: u32) {
     let m0_terms: Vec<String> = ir
         .places
         .iter()
@@ -405,6 +499,30 @@ fn try_prove_place_bound_p_invariant(ir: &PetriNetIr, target_place: &str, max_bo
         m0_terms.join(" "),
         max_bound
     );
+}
+
+/// Unbounded P-invariant proof via Z3:
+/// Finds integer place weights `w_p >= 0` such that `w(target_place) >= 1`,
+/// for every transition `t`, `sum_p w_p * (out(p,t) - in(p,t)) <= 0`,
+/// and `sum_p w_p * M0(p) <= max_bound`.
+/// If SAT, then for ALL reachable markings `M`, `M(target_place) <= w · M <= w · M0 <= max_bound`!
+fn try_prove_place_bound_p_invariant(ir: &PetriNetIr, target_place: &str, max_bound: u32) -> bool {
+    let p_idx = ir.place_index();
+    let Some(&target_i) = p_idx.get(target_place) else {
+        return false;
+    };
+
+    let mut smt = String::from("(set-logic QF_LIA)\n");
+    declare_weight_vars(&mut smt, ir.places.len());
+    let _ = writeln!(smt, "(assert (>= w_{target_i} 1))");
+
+    for t in &ir.transitions {
+        let terms = transition_delta_terms(t, &p_idx);
+        if !terms.is_empty() {
+            let _ = writeln!(smt, "(assert (<= (+ 0 {}) 0))", terms.join(" "));
+        }
+    }
+    assert_initial_marking_bound(&mut smt, ir, max_bound);
 
     matches!(check_smt2(&smt, DEFAULT_TIMEOUT_MS), Ok(SmtOutcome::Sat { .. }))
 }
@@ -420,29 +538,10 @@ fn try_prove_firing_count_p_invariant(
     let target_set: BTreeSet<usize> = target_transitions.iter().copied().collect();
     let p_idx = ir.place_index();
     let mut smt = String::from("(set-logic QF_LIA)\n");
-
-    for i in 0..ir.places.len() {
-        let _ = writeln!(smt, "(declare-const w_{i} Int)");
-        let _ = writeln!(smt, "(assert (>= w_{i} 0))");
-    }
+    declare_weight_vars(&mut smt, ir.places.len());
 
     for (ti, t) in ir.transitions.iter().enumerate() {
-        let mut delta: BTreeMap<usize, i64> = BTreeMap::new();
-        for (p, w) in &t.inputs {
-            if let Some(&i) = p_idx.get(p) {
-                *delta.entry(i).or_default() -= *w as i64;
-            }
-        }
-        for (p, w) in &t.outputs {
-            if let Some(&i) = p_idx.get(p) {
-                *delta.entry(i).or_default() += *w as i64;
-            }
-        }
-        let mut terms: Vec<String> = delta
-            .into_iter()
-            .filter(|(_, d)| *d != 0)
-            .map(|(i, d)| format!("(* {} w_{i})", fmt_int(d)))
-            .collect();
+        let mut terms = transition_delta_terms(t, &p_idx);
         if target_set.contains(&ti) {
             terms.push("1".to_string());
         }
@@ -450,20 +549,7 @@ fn try_prove_firing_count_p_invariant(
             let _ = writeln!(smt, "(assert (<= (+ 0 {}) 0))", terms.join(" "));
         }
     }
-
-    let m0_terms: Vec<String> = ir
-        .places
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.initial_tokens > 0)
-        .map(|(i, p)| format!("(* {} w_{i})", p.initial_tokens))
-        .collect();
-    let _ = writeln!(
-        smt,
-        "(assert (<= (+ 0 {}) {}))",
-        m0_terms.join(" "),
-        max_bound
-    );
+    assert_initial_marking_bound(&mut smt, ir, max_bound);
 
     matches!(check_smt2(&smt, DEFAULT_TIMEOUT_MS), Ok(SmtOutcome::Sat { .. }))
 }
@@ -476,71 +562,127 @@ fn try_prove_firing_count_p_invariant(
 fn emit_bmc_prefix(smt: &mut String, ir: &PetriNetIr, depth: usize) {
     let p_idx = ir.place_index();
     let _ = writeln!(smt, "(set-logic QF_LIA)");
+    emit_marking_decls_and_init(smt, ir, depth);
+    for step in 0..depth {
+        emit_step_fire_vars(smt, ir.transitions.len(), step);
+        emit_step_enabledness(smt, ir, &p_idx, step);
+        emit_step_state_updates(smt, ir, &p_idx, step);
+    }
+}
 
+fn emit_marking_decls_and_init(smt: &mut String, ir: &PetriNetIr, depth: usize) {
     for step in 0..=depth {
         for pi in 0..ir.places.len() {
             let _ = writeln!(smt, "(declare-const m_{step}_{pi} Int)");
             let _ = writeln!(smt, "(assert (>= m_{step}_{pi} 0))");
         }
     }
-
-    // Initial marking
     for (pi, p) in ir.places.iter().enumerate() {
         let _ = writeln!(smt, "(assert (= m_0_{pi} {}))", p.initial_tokens);
     }
+}
 
-    for step in 0..depth {
-        let mut fire_vars = Vec::with_capacity(ir.transitions.len());
-        for ti in 0..ir.transitions.len() {
-            let v = format!("f_{step}_{ti}");
-            let _ = writeln!(smt, "(declare-const {v} Int)");
-            let _ = writeln!(smt, "(assert (or (= {v} 0) (= {v} 1)))");
-            fire_vars.push(v);
-        }
-        // At most one transition fires per step (interleaving semantics; covers all concurrent orders)
-        let _ = writeln!(smt, "(assert (<= (+ 0 {}) 1))", fire_vars.join(" "));
+fn emit_step_fire_vars(smt: &mut String, transition_count: usize, step: usize) {
+    let mut fire_vars = Vec::with_capacity(transition_count);
+    for ti in 0..transition_count {
+        let v = format!("f_{step}_{ti}");
+        let _ = writeln!(smt, "(declare-const {v} Int)");
+        let _ = writeln!(smt, "(assert (or (= {v} 0) (= {v} 1)))");
+        fire_vars.push(v);
+    }
+    let _ = writeln!(smt, "(assert (<= (+ 0 {}) 1))", fire_vars.join(" "));
+}
 
-        // Enabledness conditions (inputs + inhibitors)
-        for (ti, t) in ir.transitions.iter().enumerate() {
-            let fv = format!("f_{step}_{ti}");
-            let mut conds = Vec::new();
-            for (p, w) in &t.inputs {
-                if let Some(&pi) = p_idx.get(p) {
-                    conds.push(format!("(>= m_{step}_{pi} {w})"));
-                }
-            }
-            for p in &t.inhibitors {
-                if let Some(&pi) = p_idx.get(p) {
-                    conds.push(format!("(= m_{step}_{pi} 0)"));
-                }
-            }
-            if !conds.is_empty() {
-                let _ = writeln!(smt, "(assert (=> (= {fv} 1) (and {})))", conds.join(" "));
-            }
+fn emit_step_enabledness(
+    smt: &mut String,
+    ir: &PetriNetIr,
+    p_idx: &BTreeMap<String, usize>,
+    step: usize,
+) {
+    for (ti, t) in ir.transitions.iter().enumerate() {
+        let conds = transition_enabled_conds(t, p_idx, step);
+        if !conds.is_empty() {
+            let _ = writeln!(
+                smt,
+                "(assert (=> (= f_{step}_{ti} 1) (and {})))",
+                conds.join(" ")
+            );
         }
+    }
+}
 
-        // State update per place
-        for pi in 0..ir.places.len() {
-            let next = step + 1;
-            let mut terms = vec![format!("m_{step}_{pi}")];
-            for (ti, t) in ir.transitions.iter().enumerate() {
-                let mut delta: i64 = 0;
-                for (p, w) in &t.inputs {
-                    if p_idx.get(p) == Some(&pi) {
-                        delta -= *w as i64;
-                    }
-                }
-                for (p, w) in &t.outputs {
-                    if p_idx.get(p) == Some(&pi) {
-                        delta += *w as i64;
-                    }
-                }
-                if delta != 0 {
-                    terms.push(format!("(* {} f_{step}_{ti})", fmt_int(delta)));
-                }
-            }
-            let _ = writeln!(smt, "(assert (= m_{next}_{pi} (+ {})))", terms.join(" "));
+fn transition_enabled_conds(
+    t: &Transition,
+    p_idx: &BTreeMap<String, usize>,
+    step: usize,
+) -> Vec<String> {
+    let mut conds = Vec::new();
+    for (p, w) in &t.inputs {
+        if let Some(&pi) = p_idx.get(p) {
+            conds.push(format!("(>= m_{step}_{pi} {w})"));
         }
+    }
+    for p in &t.inhibitors {
+        if let Some(&pi) = p_idx.get(p) {
+            conds.push(format!("(= m_{step}_{pi} 0)"));
+        }
+    }
+    conds
+}
+
+fn emit_step_state_updates(
+    smt: &mut String,
+    ir: &PetriNetIr,
+    p_idx: &BTreeMap<String, usize>,
+    step: usize,
+) {
+    let next = step + 1;
+    for pi in 0..ir.places.len() {
+        let terms = place_update_terms(ir, p_idx, pi, step);
+        let _ = writeln!(smt, "(assert (= m_{next}_{pi} (+ {})))", terms.join(" "));
+    }
+}
+
+fn place_update_terms(
+    ir: &PetriNetIr,
+    p_idx: &BTreeMap<String, usize>,
+    pi: usize,
+    step: usize,
+) -> Vec<String> {
+    let mut terms = vec![format!("m_{step}_{pi}")];
+    for (ti, t) in ir.transitions.iter().enumerate() {
+        let delta = transition_place_delta(t, p_idx, pi);
+        if delta != 0 {
+            terms.push(format!("(* {} f_{step}_{ti})", fmt_int(delta)));
+        }
+    }
+    terms
+}
+
+fn transition_place_delta(t: &Transition, p_idx: &BTreeMap<String, usize>, pi: usize) -> i64 {
+    let mut delta: i64 = 0;
+    for (p, w) in &t.inputs {
+        if p_idx.get(p) == Some(&pi) {
+            delta -= *w as i64;
+        }
+    }
+    for (p, w) in &t.outputs {
+        if p_idx.get(p) == Some(&pi) {
+            delta += *w as i64;
+        }
+    }
+    delta
+}
+
+fn solve_bmc_trace(
+    smt: &str,
+    ir: &PetriNetIr,
+    depth: usize,
+) -> Result<Option<Vec<String>>, String> {
+    match check_smt2(smt, DEFAULT_TIMEOUT_MS)? {
+        SmtOutcome::Unsat => Ok(None),
+        SmtOutcome::Sat { ints, .. } => Ok(Some(extract_trace(ir, &ints, depth))),
+        SmtOutcome::Unknown(msg) => Err(msg),
     }
 }
 
@@ -573,12 +715,7 @@ fn bmc_check_place_exceeds(
         .map(|s| format!("(> m_{s}_{pi} {max_bound})"))
         .collect();
     let _ = writeln!(smt, "(assert (or {}))", clauses.join(" "));
-
-    match check_smt2(&smt, DEFAULT_TIMEOUT_MS)? {
-        SmtOutcome::Unsat => Ok(None),
-        SmtOutcome::Sat { ints, .. } => Ok(Some(extract_trace(ir, &ints, depth))),
-        SmtOutcome::Unknown(msg) => Err(msg),
-    }
+    solve_bmc_trace(&smt, ir, depth)
 }
 
 fn bmc_check_firing_count_exceeds(
@@ -596,12 +733,7 @@ fn bmc_check_firing_count_exceeds(
         }
     }
     let _ = writeln!(smt, "(assert (> (+ 0 {}) {max_bound}))", sum_terms.join(" "));
-
-    match check_smt2(&smt, DEFAULT_TIMEOUT_MS)? {
-        SmtOutcome::Unsat => Ok(None),
-        SmtOutcome::Sat { ints, .. } => Ok(Some(extract_trace(ir, &ints, depth))),
-        SmtOutcome::Unknown(msg) => Err(msg),
-    }
+    solve_bmc_trace(&smt, ir, depth)
 }
 
 fn bmc_check_precedence_violated(
@@ -612,34 +744,34 @@ fn bmc_check_precedence_violated(
 ) -> Result<Option<Vec<String>>, String> {
     let mut smt = String::new();
     emit_bmc_prefix(&mut smt, ir, depth);
+    let bad_steps: Vec<String> = (0..depth)
+        .map(|s| step_precedence_violation(target_transitions, prereq_transitions, s))
+        .collect();
+    let _ = writeln!(smt, "(assert (or {}))", bad_steps.join(" "));
+    solve_bmc_trace(&smt, ir, depth)
+}
 
-    // Violation: exists step `s` where a target fires at `s` AND no prereq fired in 0..s.
-    let mut bad_steps = Vec::new();
-    for s in 0..depth {
-        let target_fired: Vec<String> = target_transitions
-            .iter()
-            .map(|&ti| format!("(= f_{s}_{ti} 1)"))
-            .collect();
-        let target_expr = format!("(or {})", target_fired.join(" "));
+fn step_precedence_violation(
+    target_transitions: &[usize],
+    prereq_transitions: &[usize],
+    s: usize,
+) -> String {
+    let target_fired: Vec<String> = target_transitions
+        .iter()
+        .map(|&ti| format!("(= f_{s}_{ti} 1)"))
+        .collect();
+    let target_expr = format!("(or {})", target_fired.join(" "));
 
-        let mut no_prereq = Vec::new();
-        for prev in 0..s {
-            for &pi in prereq_transitions {
-                no_prereq.push(format!("(= f_{prev}_{pi} 0)"));
-            }
-        }
-        if no_prereq.is_empty() {
-            bad_steps.push(target_expr);
-        } else {
-            bad_steps.push(format!("(and {target_expr} {})", no_prereq.join(" ")));
+    let mut no_prereq = Vec::new();
+    for prev in 0..s {
+        for &pi in prereq_transitions {
+            no_prereq.push(format!("(= f_{prev}_{pi} 0)"));
         }
     }
-    let _ = writeln!(smt, "(assert (or {}))", bad_steps.join(" "));
-
-    match check_smt2(&smt, DEFAULT_TIMEOUT_MS)? {
-        SmtOutcome::Unsat => Ok(None),
-        SmtOutcome::Sat { ints, .. } => Ok(Some(extract_trace(ir, &ints, depth))),
-        SmtOutcome::Unknown(msg) => Err(msg),
+    if no_prereq.is_empty() {
+        target_expr
+    } else {
+        format!("(and {target_expr} {})", no_prereq.join(" "))
     }
 }
 
@@ -650,53 +782,63 @@ fn bmc_check_concurrently_enabled(
     depth: usize,
 ) -> Result<Option<Vec<String>>, String> {
     let p_idx = ir.place_index();
-    let mut smt = String::new();
-    emit_bmc_prefix(&mut smt, ir, depth);
-
     let ta = &ir.transitions[ti_a];
     let tb = &ir.transitions[ti_b];
+    let combined_in = combined_input_demands(ta, tb, &p_idx);
 
-    // Two transitions can race concurrently at step `s` if BOTH have enough tokens independently
-    // (sum of their shared input demands <= m_s_p) and all their inhibitors are 0.
-    let mut race_steps = Vec::new();
-    for s in 0..=depth {
-        let mut combined_in: BTreeMap<usize, u32> = BTreeMap::new();
-        for (p, w) in ta.inputs.iter().chain(tb.inputs.iter()) {
-            if let Some(&pi) = p_idx.get(p) {
-                *combined_in.entry(pi).or_default() += *w;
-            }
-        }
-        let mut conds = Vec::new();
-        for (pi, w) in combined_in {
-            conds.push(format!("(>= m_{s}_{pi} {w})"));
-        }
-        for p in ta.inhibitors.iter().chain(tb.inhibitors.iter()) {
-            if let Some(&pi) = p_idx.get(p) {
-                conds.push(format!("(= m_{s}_{pi} 0)"));
-            }
-        }
-        if !conds.is_empty() {
-            race_steps.push(format!("(and {})", conds.join(" ")));
-        }
-    }
+    let race_steps: Vec<String> = (0..=depth)
+        .filter_map(|s| step_race_clause(s, &combined_in, ta, tb, &p_idx))
+        .collect();
     if race_steps.is_empty() {
         return Ok(None);
     }
+
+    let mut smt = String::new();
+    emit_bmc_prefix(&mut smt, ir, depth);
     let _ = writeln!(smt, "(assert (or {}))", race_steps.join(" "));
 
-    match check_smt2(&smt, DEFAULT_TIMEOUT_MS)? {
-        SmtOutcome::Unsat => Ok(None),
-        SmtOutcome::Sat { ints, .. } => {
-            let mut trace = extract_trace(ir, &ints, depth);
-            trace.push(format!(
-                "concurrently enabled: {} || {}",
-                sanitize_ident(&ta.id),
-                sanitize_ident(&tb.id)
-            ));
-            Ok(Some(trace))
-        }
-        SmtOutcome::Unknown(msg) => Err(msg),
+    let mut outcome = solve_bmc_trace(&smt, ir, depth)?;
+    if let Some(ref mut trace) = outcome {
+        trace.push(format!(
+            "concurrently enabled: {} || {}",
+            sanitize_ident(&ta.id),
+            sanitize_ident(&tb.id)
+        ));
     }
+    Ok(outcome)
+}
+
+fn combined_input_demands(
+    ta: &Transition,
+    tb: &Transition,
+    p_idx: &BTreeMap<String, usize>,
+) -> BTreeMap<usize, u32> {
+    let mut combined: BTreeMap<usize, u32> = BTreeMap::new();
+    for (p, w) in ta.inputs.iter().chain(tb.inputs.iter()) {
+        if let Some(&pi) = p_idx.get(p) {
+            *combined.entry(pi).or_default() += *w;
+        }
+    }
+    combined
+}
+
+fn step_race_clause(
+    s: usize,
+    combined_in: &BTreeMap<usize, u32>,
+    ta: &Transition,
+    tb: &Transition,
+    p_idx: &BTreeMap<String, usize>,
+) -> Option<String> {
+    let mut conds = Vec::new();
+    for (&pi, &w) in combined_in {
+        conds.push(format!("(>= m_{s}_{pi} {w})"));
+    }
+    for p in ta.inhibitors.iter().chain(tb.inhibitors.iter()) {
+        if let Some(&pi) = p_idx.get(p) {
+            conds.push(format!("(= m_{s}_{pi} 0)"));
+        }
+    }
+    (!conds.is_empty()).then(|| format!("(and {})", conds.join(" ")))
 }
 
 fn bmc_check_deadlock(ir: &PetriNetIr, depth: usize) -> Result<Option<Vec<String>>, String> {
@@ -714,44 +856,51 @@ fn bmc_check_deadlock(ir: &PetriNetIr, depth: usize) -> Result<Option<Vec<String
 
     let mut smt = String::new();
     emit_bmc_prefix(&mut smt, ir, depth);
-
-    let mut dead_steps = Vec::new();
-    for s in 0..=depth {
-        let non_terminal: Vec<String> = terminal_indices
-            .iter()
-            .map(|&pi| format!("(= m_{s}_{pi} 0)"))
-            .collect();
-        let mut all_disabled = Vec::new();
-        for t in &ir.transitions {
-            let mut dis_reasons = Vec::new();
-            for (p, w) in &t.inputs {
-                if let Some(&pi) = p_idx.get(p) {
-                    dis_reasons.push(format!("(< m_{s}_{pi} {w})"));
-                }
-            }
-            for p in &t.inhibitors {
-                if let Some(&pi) = p_idx.get(p) {
-                    dis_reasons.push(format!("(> m_{s}_{pi} 0)"));
-                }
-            }
-            if dis_reasons.is_empty() {
-                all_disabled.push("false".to_string());
-            } else {
-                all_disabled.push(format!("(or {})", dis_reasons.join(" ")));
-            }
-        }
-        dead_steps.push(format!(
-            "(and {} {})",
-            non_terminal.join(" "),
-            all_disabled.join(" ")
-        ));
-    }
+    let dead_steps: Vec<String> = (0..=depth)
+        .map(|s| step_deadlock_clause(ir, &p_idx, &terminal_indices, s))
+        .collect();
     let _ = writeln!(smt, "(assert (or {}))", dead_steps.join(" "));
+    solve_bmc_trace(&smt, ir, depth)
+}
 
-    match check_smt2(&smt, DEFAULT_TIMEOUT_MS)? {
-        SmtOutcome::Unsat => Ok(None),
-        SmtOutcome::Sat { ints, .. } => Ok(Some(extract_trace(ir, &ints, depth))),
-        SmtOutcome::Unknown(msg) => Err(msg),
+fn step_deadlock_clause(
+    ir: &PetriNetIr,
+    p_idx: &BTreeMap<String, usize>,
+    terminal_indices: &[usize],
+    s: usize,
+) -> String {
+    let non_terminal: Vec<String> = terminal_indices
+        .iter()
+        .map(|&pi| format!("(= m_{s}_{pi} 0)"))
+        .collect();
+    let all_disabled: Vec<String> = ir
+        .transitions
+        .iter()
+        .map(|t| transition_disabled_expr(t, p_idx, s))
+        .collect();
+    format!("(and {} {})", non_terminal.join(" "), all_disabled.join(" "))
+}
+
+fn transition_disabled_expr(
+    t: &Transition,
+    p_idx: &BTreeMap<String, usize>,
+    s: usize,
+) -> String {
+    let mut dis_reasons = Vec::new();
+    for (p, w) in &t.inputs {
+        if let Some(&pi) = p_idx.get(p) {
+            dis_reasons.push(format!("(< m_{s}_{pi} {w})"));
+        }
+    }
+    for p in &t.inhibitors {
+        if let Some(&pi) = p_idx.get(p) {
+            dis_reasons.push(format!("(> m_{s}_{pi} 0)"));
+        }
+    }
+    if dis_reasons.is_empty() {
+        "false".to_string()
+    } else {
+        format!("(or {})", dis_reasons.join(" "))
     }
 }
 

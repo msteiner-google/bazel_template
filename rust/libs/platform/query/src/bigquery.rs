@@ -217,11 +217,49 @@ impl BigQueryQueryClient {
         params: &[QueryParam],
     ) -> Result<Vec<Value>, QueryError> {
         let token = self.resolve_access_token().await?;
+        let first_page = self.execute_initial_query(&token, sql, params).await?;
+        let schema = first_page.schema.clone().unwrap_or_default();
+        let mut results = parse_query_rows(&schema, &first_page.rows)?;
+
+        let job_id = first_page
+            .job_reference
+            .as_ref()
+            .and_then(|jr| jr.job_id.clone());
+        let job_location = first_page
+            .job_reference
+            .as_ref()
+            .and_then(|jr| jr.location.clone())
+            .or_else(|| self.location.clone());
+        let mut next_page_token = first_page.page_token;
+
+        while let Some(page_token) = next_page_token {
+            let jid = job_id.as_deref().ok_or_else(|| {
+                QueryError::Upstream(
+                    "BigQuery response returned pageToken without jobReference.jobId".to_string(),
+                )
+            })?;
+            let page = self
+                .fetch_query_page(&token, jid, &page_token, job_location.as_deref())
+                .await?;
+            let page_schema = page.schema.as_ref().unwrap_or(&schema);
+            let mut page_rows = parse_query_rows(page_schema, &page.rows)?;
+            results.append(&mut page_rows);
+            next_page_token = page.page_token;
+        }
+
+        Ok(results)
+    }
+
+    async fn execute_initial_query(
+        &self,
+        token: &str,
+        sql: &str,
+        params: &[QueryParam],
+    ) -> Result<BigQueryQueryResponse, QueryError> {
         let query_parameters = params
             .iter()
             .map(to_bq_param)
             .collect::<Result<Vec<_>, _>>()?;
-
         let timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
         let request_body = QueryRequest {
             query: sql,
@@ -235,7 +273,7 @@ impl BigQueryQueryClient {
         let response = self
             .client
             .post(self.queries_url())
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .json(&request_body)
             .send()
             .await
@@ -243,56 +281,38 @@ impl BigQueryQueryClient {
 
         let first_page = decode_bq_response(response).await?;
         check_bq_response_errors(&first_page)?;
-
         if first_page.job_complete == Some(false) {
             return Err(QueryError::Upstream(format!(
                 "BigQuery query did not complete within {timeout_ms}ms"
             )));
         }
+        Ok(first_page)
+    }
 
-        let schema = first_page.schema.clone().unwrap_or_default();
-        let mut results = parse_query_rows(&schema, &first_page.rows)?;
-
-        let mut next_page_token = first_page.page_token;
-        let job_id = first_page
-            .job_reference
-            .as_ref()
-            .and_then(|jr| jr.job_id.clone());
-        let job_location = first_page
-            .job_reference
-            .as_ref()
-            .and_then(|jr| jr.location.clone())
-            .or_else(|| self.location.clone());
-
-        while let Some(page_token) = next_page_token {
-            let Some(ref jid) = job_id else {
-                return Err(QueryError::Upstream(
-                    "BigQuery response returned pageToken without jobReference.jobId".to_string(),
-                ));
-            };
-            let url = self.query_results_url(jid);
-            let mut query_params: Vec<(&str, &str)> = vec![("pageToken", page_token.as_str())];
-            if let Some(ref loc) = job_location {
-                query_params.push(("location", loc.as_str()));
-            }
-            let page_resp = self
-                .client
-                .get(url)
-                .query(&query_params)
-                .bearer_auth(&token)
-                .send()
-                .await
-                .map_err(|e| QueryError::Http(format!("BigQuery pagination request failed: {e}")))?;
-
-            let page = decode_bq_response(page_resp).await?;
-            check_bq_response_errors(&page)?;
-            let page_schema = page.schema.as_ref().unwrap_or(&schema);
-            let mut page_rows = parse_query_rows(page_schema, &page.rows)?;
-            results.append(&mut page_rows);
-            next_page_token = page.page_token;
+    async fn fetch_query_page(
+        &self,
+        token: &str,
+        job_id: &str,
+        page_token: &str,
+        job_location: Option<&str>,
+    ) -> Result<BigQueryQueryResponse, QueryError> {
+        let url = self.query_results_url(job_id);
+        let mut query_params: Vec<(&str, &str)> = vec![("pageToken", page_token)];
+        if let Some(loc) = job_location {
+            query_params.push(("location", loc));
         }
+        let page_resp = self
+            .client
+            .get(url)
+            .query(&query_params)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| QueryError::Http(format!("BigQuery pagination request failed: {e}")))?;
 
-        Ok(results)
+        let page = decode_bq_response(page_resp).await?;
+        check_bq_response_errors(&page)?;
+        Ok(page)
     }
 
     /// Executes a parameterized SQL query and deserializes each row into `T`.
@@ -318,36 +338,35 @@ impl BigQueryQueryClient {
     /// 3. GCP Metadata Server
     /// 4. `gcloud auth print-access-token` CLI fallback
     pub async fn resolve_access_token(&self) -> Result<String, QueryError> {
-        if let Some(ref token) = self.access_token_override {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
-            }
-        }
-
-        if let Ok(token) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN") {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
-            }
+        let static_token = self
+            .access_token_override
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .or_else(|| {
+                std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
+                    .ok()
+                    .and_then(|raw| non_empty_trimmed(&raw))
+            });
+        if let Some(token) = static_token {
+            return Ok(token);
         }
 
         let mut errors = Vec::new();
-
-        match self.fetch_metadata_token().await {
-            Ok(token) => return Ok(token),
-            Err(err) => {
-                tracing::debug!(error = %err, "GCP metadata server token lookup failed");
-                errors.push(format!("metadata server: {err}"));
-            }
+        if let Some(token) = record_token_error(
+            self.fetch_metadata_token().await,
+            "metadata server",
+            "GCP metadata server token lookup failed",
+            &mut errors,
+        ) {
+            return Ok(token);
         }
-
-        match fetch_gcloud_token().await {
-            Ok(token) => return Ok(token),
-            Err(err) => {
-                tracing::debug!(error = %err, "gcloud access token lookup failed");
-                errors.push(format!("gcloud CLI: {err}"));
-            }
+        if let Some(token) = record_token_error(
+            fetch_gcloud_token().await,
+            "gcloud CLI",
+            "gcloud access token lookup failed",
+            &mut errors,
+        ) {
+            return Ok(token);
         }
 
         Err(QueryError::Auth(format!(
@@ -383,6 +402,27 @@ impl BigQueryQueryClient {
             return Err("empty access_token in metadata response".to_string());
         }
         Ok(token)
+    }
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn record_token_error(
+    outcome: Result<String, String>,
+    source: &str,
+    log_msg: &str,
+    errors: &mut Vec<String>,
+) -> Option<String> {
+    match outcome {
+        Ok(token) => Some(token),
+        Err(err) => {
+            tracing::debug!(error = %err, "{}", log_msg);
+            errors.push(format!("{source}: {err}"));
+            None
+        }
     }
 }
 
@@ -425,16 +465,8 @@ fn to_bq_param(param: &QueryParam) -> Result<BqQueryParameter, QueryError> {
     let (param_type, value) = match &param.value {
         QueryParamValue::String(s) => ("STRING", s.clone()),
         QueryParamValue::Int64(n) => ("INT64", n.to_string()),
-        QueryParamValue::Float64(f) => {
-            if !f.is_finite() {
-                return Err(QueryError::Config(format!(
-                    "BigQuery FLOAT64 parameter `{}` must be finite",
-                    param.name
-                )));
-            }
-            ("FLOAT64", f.to_string())
-        }
-        QueryParamValue::Bool(b) => ("BOOL", if *b { "true" } else { "false" }.to_string()),
+        QueryParamValue::Float64(f) => format_finite_float(&param.name, *f)?,
+        QueryParamValue::Bool(b) => ("BOOL", b.to_string()),
         QueryParamValue::Date(d) => ("DATE", d.clone()),
     };
 
@@ -443,6 +475,15 @@ fn to_bq_param(param: &QueryParam) -> Result<BqQueryParameter, QueryError> {
         parameter_type: BqQueryParameterType { param_type },
         parameter_value: BqQueryParameterValue { value },
     })
+}
+
+fn format_finite_float(name: &str, value: f64) -> Result<(&'static str, String), QueryError> {
+    if !value.is_finite() {
+        return Err(QueryError::Config(format!(
+            "BigQuery FLOAT64 parameter `{name}` must be finite"
+        )));
+    }
+    Ok(("FLOAT64", value.to_string()))
 }
 
 async fn decode_bq_response(
@@ -517,30 +558,48 @@ fn is_repeated(field: &BigQueryTableFieldSchema) -> bool {
         .is_some_and(|m| m.eq_ignore_ascii_case("REPEATED"))
 }
 
-fn parse_field_value(field: &BigQueryTableFieldSchema, raw: &Value) -> Result<Value, String> {
-    if is_repeated(field) {
-        if raw.is_null() {
-            return Ok(Value::Array(Vec::new()));
-        }
-        let items = raw
-            .as_array()
-            .ok_or_else(|| format!("expected array for REPEATED field `{}`", field.name))?;
-        let mut parsed = Vec::with_capacity(items.len());
-        for (idx, item) in items.iter().enumerate() {
-            let inner = match item {
-                Value::Object(map) if map.contains_key("v") => {
-                    map.get("v").unwrap_or(&Value::Null)
-                }
-                other => other,
-            };
-            let val = parse_single_value(field, inner)
-                .map_err(|e| format!("[{idx}]: {e}"))?;
-            parsed.push(val);
-        }
-        return Ok(Value::Array(parsed));
-    }
+type BqValueParser = fn(&BigQueryTableFieldSchema, &str, &Value) -> Result<Value, String>;
 
-    parse_single_value(field, raw)
+const BQ_VALUE_PARSERS: &[(&str, BqValueParser)] = &[
+    ("RECORD", parse_record_value),
+    ("STRUCT", parse_record_value),
+    ("INT64", parse_int64_value),
+    ("INTEGER", parse_int64_value),
+    ("FLOAT64", parse_float64_value),
+    ("FLOAT", parse_float64_value),
+    ("BOOL", parse_bool_value),
+    ("BOOLEAN", parse_bool_value),
+    ("JSON", parse_json_value),
+    ("STRING", parse_string_like_value),
+    ("TIMESTAMP", parse_string_like_value),
+    ("DATE", parse_string_like_value),
+    ("DATETIME", parse_string_like_value),
+    ("TIME", parse_string_like_value),
+    ("NUMERIC", parse_string_like_value),
+    ("BIGNUMERIC", parse_string_like_value),
+    ("BYTES", parse_string_like_value),
+    ("GEOGRAPHY", parse_string_like_value),
+];
+
+fn parse_field_value(field: &BigQueryTableFieldSchema, raw: &Value) -> Result<Value, String> {
+    if !is_repeated(field) {
+        return parse_single_value(field, raw);
+    }
+    if raw.is_null() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let items = raw
+        .as_array()
+        .ok_or_else(|| format!("expected array for REPEATED field `{}`", field.name))?;
+    let parsed = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let inner = item.as_object().and_then(|m| m.get("v")).unwrap_or(item);
+            parse_single_value(field, inner).map_err(|e| format!("[{idx}]: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Value::Array(parsed))
 }
 
 fn parse_single_value(field: &BigQueryTableFieldSchema, raw: &Value) -> Result<Value, String> {
@@ -549,77 +608,121 @@ fn parse_single_value(field: &BigQueryTableFieldSchema, raw: &Value) -> Result<V
     }
 
     let bq_type = field.field_type.to_ascii_uppercase();
-    match bq_type.as_str() {
-        "RECORD" | "STRUCT" => {
-            let cells = raw
-                .get("f")
-                .and_then(Value::as_array)
-                .ok_or_else(|| format!("expected RECORD object with `f` array for `{}`", field.name))?;
-            if cells.len() != field.fields.len() {
-                return Err(format!(
-                    "RECORD `{}` cell count ({}) does not match subfield count ({})",
-                    field.name,
-                    cells.len(),
-                    field.fields.len()
-                ));
-            }
-            let mut map = Map::with_capacity(field.fields.len());
-            for (sub_field, cell) in field.fields.iter().zip(cells.iter()) {
-                let inner = cell.get("v").unwrap_or(&Value::Null);
-                let val = parse_field_value(sub_field, inner)
-                    .map_err(|e| format!("{}: {e}", sub_field.name))?;
-                map.insert(sub_field.name.clone(), val);
-            }
-            Ok(Value::Object(map))
+    if let Some((_, parser)) = BQ_VALUE_PARSERS.iter().find(|(ty, _)| *ty == bq_type) {
+        return parser(field, &bq_type, raw);
+    }
+
+    Ok(raw.clone())
+}
+
+fn parse_record_value(
+    field: &BigQueryTableFieldSchema,
+    _bq_type: &str,
+    raw: &Value,
+) -> Result<Value, String> {
+    let cells = raw
+        .get("f")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("expected RECORD object with `f` array for `{}`", field.name))?;
+    if cells.len() != field.fields.len() {
+        return Err(format!(
+            "RECORD `{}` cell count ({}) does not match subfield count ({})",
+            field.name,
+            cells.len(),
+            field.fields.len()
+        ));
+    }
+    let mut map = Map::with_capacity(field.fields.len());
+    for (sub_field, cell) in field.fields.iter().zip(cells.iter()) {
+        let inner = cell.get("v").unwrap_or(&Value::Null);
+        let val = parse_field_value(sub_field, inner)
+            .map_err(|e| format!("{}: {e}", sub_field.name))?;
+        map.insert(sub_field.name.clone(), val);
+    }
+    Ok(Value::Object(map))
+}
+
+fn parse_int64_value(
+    _field: &BigQueryTableFieldSchema,
+    _bq_type: &str,
+    raw: &Value,
+) -> Result<Value, String> {
+    match raw {
+        Value::String(s) => {
+            let n = s
+                .parse::<i64>()
+                .map_err(|e| format!("invalid INT64 `{s}`: {e}"))?;
+            Ok(Value::Number(Number::from(n)))
         }
-        "INT64" | "INTEGER" => match raw {
-            Value::String(s) => {
-                let n = s
-                    .parse::<i64>()
-                    .map_err(|e| format!("invalid INT64 `{s}`: {e}"))?;
-                Ok(Value::Number(Number::from(n)))
-            }
-            Value::Number(n) if n.is_i64() => Ok(Value::Number(n.clone())),
-            other => Err(format!("expected INT64 string or integer, got {other}")),
-        },
-        "FLOAT64" | "FLOAT" => match raw {
-            Value::String(s) => {
-                let f = s
-                    .parse::<f64>()
-                    .map_err(|e| format!("invalid FLOAT64 `{s}`: {e}"))?;
-                let num = Number::from_f64(f)
-                    .ok_or_else(|| format!("non-finite FLOAT64 `{s}` cannot be represented in JSON"))?;
-                Ok(Value::Number(num))
-            }
-            Value::Number(n) => Ok(Value::Number(n.clone())),
-            other => Err(format!("expected FLOAT64 string or number, got {other}")),
-        },
-        "BOOL" | "BOOLEAN" => match raw {
-            Value::String(s) => {
-                if s.eq_ignore_ascii_case("true") {
-                    Ok(Value::Bool(true))
-                } else if s.eq_ignore_ascii_case("false") {
-                    Ok(Value::Bool(false))
-                } else {
-                    Err(format!("invalid BOOL `{s}`"))
-                }
-            }
-            Value::Bool(b) => Ok(Value::Bool(*b)),
-            other => Err(format!("expected BOOL string or boolean, got {other}")),
-        },
-        "JSON" => match raw {
-            Value::String(s) => serde_json::from_str::<Value>(s)
-                .map_err(|e| format!("invalid JSON column value: {e}")),
-            other => Ok(other.clone()),
-        },
-        "STRING" | "TIMESTAMP" | "DATE" | "DATETIME" | "TIME" | "NUMERIC" | "BIGNUMERIC"
-        | "BYTES" | "GEOGRAPHY" => match raw {
-            Value::String(s) => Ok(Value::String(s.clone())),
-            Value::Number(n) => Ok(Value::String(n.to_string())),
-            Value::Bool(b) => Ok(Value::String(b.to_string())),
-            other => Err(format!("expected string-like value for {bq_type}, got {other}")),
-        },
-        _ => Ok(raw.clone()),
+        Value::Number(n) if n.is_i64() => Ok(Value::Number(n.clone())),
+        other => Err(format!("expected INT64 string or integer, got {other}")),
+    }
+}
+
+fn parse_float64_value(
+    _field: &BigQueryTableFieldSchema,
+    _bq_type: &str,
+    raw: &Value,
+) -> Result<Value, String> {
+    match raw {
+        Value::String(s) => {
+            let f = s
+                .parse::<f64>()
+                .map_err(|e| format!("invalid FLOAT64 `{s}`: {e}"))?;
+            let num = Number::from_f64(f).ok_or_else(|| {
+                format!("non-finite FLOAT64 `{s}` cannot be represented in JSON")
+            })?;
+            Ok(Value::Number(num))
+        }
+        Value::Number(n) => Ok(Value::Number(n.clone())),
+        other => Err(format!("expected FLOAT64 string or number, got {other}")),
+    }
+}
+
+fn parse_bool_value(
+    _field: &BigQueryTableFieldSchema,
+    _bq_type: &str,
+    raw: &Value,
+) -> Result<Value, String> {
+    if let Some(b) = raw.as_bool() {
+        return Ok(Value::Bool(b));
+    }
+    let Some(s) = raw.as_str() else {
+        return Err(format!("expected BOOL string or boolean, got {raw}"));
+    };
+    if s.eq_ignore_ascii_case("true") {
+        return Ok(Value::Bool(true));
+    }
+    if s.eq_ignore_ascii_case("false") {
+        return Ok(Value::Bool(false));
+    }
+    Err(format!("invalid BOOL `{s}`"))
+}
+
+fn parse_json_value(
+    _field: &BigQueryTableFieldSchema,
+    _bq_type: &str,
+    raw: &Value,
+) -> Result<Value, String> {
+    match raw {
+        Value::String(s) => serde_json::from_str::<Value>(s)
+            .map_err(|e| format!("invalid JSON column value: {e}")),
+        other => Ok(other.clone()),
+    }
+}
+
+fn parse_string_like_value(
+    _field: &BigQueryTableFieldSchema,
+    bq_type: &str,
+    raw: &Value,
+) -> Result<Value, String> {
+    match raw {
+        Value::String(s) => Ok(Value::String(s.clone())),
+        Value::Number(n) => Ok(Value::String(n.to_string())),
+        Value::Bool(b) => Ok(Value::String(b.to_string())),
+        other => Err(format!(
+            "expected string-like value for {bq_type}, got {other}"
+        )),
     }
 }
 

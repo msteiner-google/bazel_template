@@ -250,54 +250,90 @@ pub(crate) fn resolve_identity_salt(
     }
 }
 
+fn resolve_config_salt(config: &AuthConfig) -> Result<Option<String>, AuthError> {
+    let (mode, salt_env) = match config {
+        AuthConfig::Oidc {
+            identity_mode,
+            identity_salt_env,
+            ..
+        }
+        | AuthConfig::Iap {
+            identity_mode,
+            identity_salt_env,
+            ..
+        }
+        | AuthConfig::ProxyHeader {
+            identity_mode,
+            identity_salt_env,
+            ..
+        } => (*identity_mode, identity_salt_env.as_deref()),
+        AuthConfig::None { .. } => return Ok(None),
+    };
+    resolve_identity_salt(mode, salt_env)
+}
+
+fn build_oidc_authenticator(
+    config: &AuthConfig,
+    salt: Option<String>,
+) -> Result<OidcAuthenticator, AuthError> {
+    let AuthConfig::Oidc {
+        issuer_url,
+        jwks_url,
+        audience,
+        allowed_domains,
+        user_id_claim,
+        identity_mode,
+        ..
+    } = config
+    else {
+        return Err(AuthError::Config("expected OIDC auth config".into()));
+    };
+    OidcAuthenticator::new(
+        issuer_url.clone(),
+        jwks_url.clone(),
+        audience.clone(),
+        allowed_domains.clone(),
+        user_id_claim.clone(),
+        *identity_mode,
+        salt,
+    )
+}
+
+fn build_iap_authenticator(
+    config: &AuthConfig,
+    salt: Option<String>,
+) -> Result<IapAuthenticator, AuthError> {
+    let AuthConfig::Iap {
+        audience,
+        jwks_url,
+        allowed_domains,
+        identity_mode,
+        ..
+    } = config
+    else {
+        return Err(AuthError::Config("expected IAP auth config".into()));
+    };
+    IapAuthenticator::new(
+        audience.clone(),
+        jwks_url.clone(),
+        allowed_domains.clone(),
+        *identity_mode,
+        salt,
+    )
+}
+
 /// Build an [`Authenticator`] instance from an [`AuthConfig`].
 pub fn build_authenticator(config: &AuthConfig) -> Result<Arc<dyn Authenticator>, AuthError> {
+    let salt = resolve_config_salt(config)?;
     match config {
-        AuthConfig::Oidc {
-            issuer_url,
-            jwks_url,
-            audience,
-            allowed_domains,
-            user_id_claim,
-            identity_mode,
-            identity_salt_env,
-        } => {
-            let salt = resolve_identity_salt(*identity_mode, identity_salt_env.as_deref())?;
-            let auth = OidcAuthenticator::new(
-                issuer_url.clone(),
-                jwks_url.clone(),
-                audience.clone(),
-                allowed_domains.clone(),
-                user_id_claim.clone(),
-                *identity_mode,
-                salt,
-            )?;
-            Ok(Arc::new(auth))
-        }
-        AuthConfig::Iap {
-            audience,
-            jwks_url,
-            allowed_domains,
-            identity_mode,
-            identity_salt_env,
-        } => {
-            let salt = resolve_identity_salt(*identity_mode, identity_salt_env.as_deref())?;
-            let auth = IapAuthenticator::new(
-                audience.clone(),
-                jwks_url.clone(),
-                allowed_domains.clone(),
-                *identity_mode,
-                salt,
-            )?;
-            Ok(Arc::new(auth))
-        }
+        AuthConfig::Oidc { .. } => Ok(Arc::new(build_oidc_authenticator(config, salt)?)),
+        AuthConfig::Iap { .. } => Ok(Arc::new(build_iap_authenticator(config, salt)?)),
         AuthConfig::ProxyHeader {
             header_name,
             allowed_domains,
             identity_mode,
-            identity_salt_env,
+            ..
         } => {
-            let salt = resolve_identity_salt(*identity_mode, identity_salt_env.as_deref())?;
             let auth = ProxyHeaderAuthenticator::new(
                 header_name,
                 allowed_domains.clone(),
@@ -306,7 +342,9 @@ pub fn build_authenticator(config: &AuthConfig) -> Result<Arc<dyn Authenticator>
             )?;
             Ok(Arc::new(auth))
         }
-        AuthConfig::None { dev_user_id } => Ok(Arc::new(NoneAuthenticator::new(dev_user_id.clone()))),
+        AuthConfig::None { dev_user_id } => {
+            Ok(Arc::new(NoneAuthenticator::new(dev_user_id.clone())))
+        }
     }
 }
 

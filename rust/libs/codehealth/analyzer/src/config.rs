@@ -119,51 +119,44 @@ impl CodeHealthConfig {
     }
 }
 
-/// Sanitizes an arbitrary identifier into a schema-valid slug matching `^[a-z0-9][a-z0-9_-]{0,127}$`.
-pub fn sanitize_slug(raw: &str) -> String {
+const SLUG_PUNCT: &[char] = &['_', '-'];
+const USER_ID_PUNCT: &[char] = &['.', '_', '-'];
+
+fn is_slug_char(ch: char, allowed_punct: &[char]) -> bool {
+    ch.is_ascii_alphanumeric() || allowed_punct.contains(&ch)
+}
+
+fn collapse_slug_chars(raw: &str, allowed_punct: &[char]) -> String {
     let mut out = String::new();
     for ch in raw.to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+        if is_slug_char(ch, allowed_punct) {
             out.push(ch);
-        } else if !out.ends_with('_') && !out.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('_') {
             out.push('_');
         }
     }
-    let trimmed = out.trim_matches(|c| c == '_' || c == '-');
-    let mut s = if trimmed.is_empty() {
+    let mut s = out.trim_matches(allowed_punct).to_string();
+    s.truncate(128);
+    s
+}
+
+/// Sanitizes an arbitrary identifier into a schema-valid slug matching `^[a-z0-9][a-z0-9_-]{0,127}$`.
+pub fn sanitize_slug(raw: &str) -> String {
+    let s = collapse_slug_chars(raw, SLUG_PUNCT);
+    if s.is_empty() {
         "project".to_string()
     } else {
-        trimmed.to_string()
-    };
-    if s.len() > 128 {
-        s.truncate(128);
+        s
     }
-    s
 }
 
 /// Sanitizes a contributor user_id into a bare slug matching `^[a-z0-9][a-z0-9._-]{0,127}$`.
 fn sanitize_user_id(raw: &str) -> Option<String> {
-    let mut out = String::new();
-    for ch in raw.to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' {
-            out.push(ch);
-        } else if !out.is_empty() && !out.ends_with('_') {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches(|c| c == '.' || c == '_' || c == '-');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut s = trimmed.to_string();
-    if s.len() > 128 {
-        s.truncate(128);
-    }
-    if s.starts_with(|c: char| c.is_ascii_alphanumeric()) {
-        Some(s)
-    } else {
-        None
-    }
+    let s = collapse_slug_chars(raw, USER_ID_PUNCT);
+    let starts_alnum = s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
+    if starts_alnum { Some(s) } else { None }
 }
 
 /// Returns `<repo_root>/.codehealth/config.yaml`.
@@ -209,24 +202,52 @@ pub fn save(repo_root: &Path, config: &CodeHealthConfig) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn insert_domain(domains: &mut BTreeSet<String>, raw: &str) {
+    let cleaned = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    if !cleaned.is_empty() {
+        domains.insert(cleaned);
+    }
+}
+
 /// Collects effective org domains from `IdentityConfig` plus `CODEHEALTH_ORG_DOMAINS` env var.
 pub fn effective_org_domains(cfg: &IdentityConfig) -> BTreeSet<String> {
     let mut domains = BTreeSet::new();
     for d in &cfg.org_domains {
-        let cleaned = d.trim().trim_start_matches('@').to_ascii_lowercase();
-        if !cleaned.is_empty() {
-            domains.insert(cleaned);
-        }
+        insert_domain(&mut domains, d);
     }
     if let Ok(env_val) = std::env::var("CODEHEALTH_ORG_DOMAINS") {
         for part in env_val.split([',', ';', ' ']) {
-            let cleaned = part.trim().trim_start_matches('@').to_ascii_lowercase();
-            if !cleaned.is_empty() {
-                domains.insert(cleaned);
-            }
+            insert_domain(&mut domains, part);
         }
     }
     domains
+}
+
+fn is_configured_self_email(cleaned_email: &str, cfg: &IdentityConfig) -> bool {
+    cfg.my_commit_emails
+        .iter()
+        .any(|m| m.trim().eq_ignore_ascii_case(cleaned_email))
+}
+
+fn format_self_user_id(uid: &str, cfg: &IdentityConfig) -> Option<String> {
+    let base = sanitize_user_id(uid)?;
+    if cfg.mode == IdentityMode::Disabled {
+        return None;
+    }
+    if cfg.mode == IdentityMode::Hashed {
+        return Some(hash_identifier(&base, &cfg.hash_salt_env));
+    }
+    Some(base)
+}
+
+fn split_email_parts(cleaned: &str) -> Option<(&str, &str)> {
+    let (local_part, domain) = cleaned.split_once('@')?;
+    let local_part = local_part.trim();
+    let domain = domain.trim();
+    if local_part.is_empty() || domain.is_empty() {
+        return None;
+    }
+    Some((local_part, domain))
 }
 
 /// Normalizes a commit email into a bare org-scoped `user_id` slug (never a raw email),
@@ -240,41 +261,23 @@ pub fn normalize_contributor_id(email: &str, cfg: &IdentityConfig) -> Option<Str
         return None;
     }
 
-    // Check explicit self-email alias list first
-    let is_my_email = cfg
-        .my_commit_emails
-        .iter()
-        .any(|m| m.trim().eq_ignore_ascii_case(&cleaned));
-    if is_my_email {
-        if let Some(uid) = &cfg.my_user_id {
-            let base = sanitize_user_id(uid)?;
-            return match cfg.mode {
-                IdentityMode::LocalPart => Some(base),
-                IdentityMode::Hashed => Some(hash_identifier(&base, &cfg.hash_salt_env)),
-                IdentityMode::Disabled => None,
-            };
-        }
+    let is_my_email = is_configured_self_email(&cleaned, cfg);
+    if let Some(uid) = cfg.my_user_id.as_deref().filter(|_| is_my_email) {
+        return format_self_user_id(uid, cfg);
     }
 
-    let (local_part, domain) = cleaned.split_once('@')?;
-    let domain = domain.trim();
-    let local_part = local_part.trim();
-    if local_part.is_empty() || domain.is_empty() {
-        return None;
-    }
-
+    let (local_part, domain) = split_email_parts(&cleaned)?;
     let domains = effective_org_domains(cfg);
     if !is_my_email && !domains.contains(domain) {
         return None;
     }
 
+    if cfg.mode == IdentityMode::Hashed {
+        return Some(hash_identifier(&cleaned, &cfg.hash_salt_env));
+    }
     // Strip `+tag` suffix from local part for consistent attribution
     let stripped_local = local_part.split('+').next().unwrap_or(local_part);
-    match cfg.mode {
-        IdentityMode::LocalPart => sanitize_user_id(stripped_local),
-        IdentityMode::Hashed => Some(hash_identifier(&cleaned, &cfg.hash_salt_env)),
-        IdentityMode::Disabled => None,
-    }
+    sanitize_user_id(stripped_local)
 }
 
 fn hash_identifier(value: &str, salt_env: &str) -> String {

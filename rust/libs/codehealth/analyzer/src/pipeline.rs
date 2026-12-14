@@ -1,12 +1,12 @@
 use crate::agent_verify::{resolve_spec_path, run_agent_verification};
-use crate::ast_engine::{aggregate_ast_metrics, analyze_files};
-use crate::clones::compute_clones;
-use crate::config;
+use crate::ast_engine::{AstAggregateMetrics, FileAnalysis, aggregate_ast_metrics, analyze_files};
+use crate::clones::{CloneResult, compute_clones};
+use crate::config::{self, CodeHealthConfig};
 use crate::discovery::{discover_files, ensure_git_info_exclude};
-use crate::dsm::compute_dsm;
-use crate::git_mining::mine_git_history;
+use crate::dsm::{DsmResult, compute_dsm};
+use crate::git_mining::{GitMiningResult, mine_git_history};
 use crate::report::{ReportContext, write_reports};
-use crate::sast::run_stage4;
+use crate::sast::{SastAndSupplyChainResult, run_stage4};
 use crate::scoring::{ScoreInputs, compute_scores, round2};
 use crate::summary::{load_handoff_override, load_summary_for_head};
 use anyhow::{Context, Result, bail};
@@ -52,12 +52,58 @@ pub struct AnalyzeOutput {
     pub metrics_path: PathBuf,
 }
 
+struct CollectedStages {
+    analyses: Vec<FileAnalysis>,
+    ast_agg: AstAggregateMetrics,
+    clones: CloneResult,
+    dsm: DsmResult,
+    git_res: GitMiningResult,
+    s4: SastAndSupplyChainResult,
+    receipt: Option<VerificationReceipt>,
+    blocker: Option<String>,
+}
+
 /// Runs the full 5-stage offline CodeHealth analysis pipeline and writes local artifacts.
 pub fn run_analyze(opts: &AnalyzeOptions) -> Result<AnalyzeOutput> {
     let repo_root = &opts.repo_root;
     let cfg = config::load_or_default(repo_root)?;
     let _ = ensure_git_info_exclude(repo_root);
 
+    let mut stages = collect_pipeline_stages(opts, &cfg)?;
+    let metrics = assemble_scored_metrics(opts, &cfg, &mut stages)?;
+    let handoff_gate = evaluate_handoff_gate(&metrics);
+
+    let paths = write_reports(
+        repo_root,
+        &ReportContext {
+            metrics: &metrics,
+            handoff_gate: &handoff_gate,
+            agent_proof_blocker: stages.blocker.as_deref(),
+            analyses: &stages.analyses,
+            hotspots: &stages.git_res.hotspots,
+            clone_pairs: &stages.clones.pairs,
+            architecture_cycles: &stages.dsm.cycles,
+            secret_findings: &stages.s4.secret_findings,
+            receipt: stages.receipt.as_ref(),
+        },
+    )?;
+
+    Ok(AnalyzeOutput {
+        metrics,
+        handoff_gate,
+        agent_proof_blocker: stages.blocker,
+        verification_receipt: stages.receipt,
+        local_audit_path: paths.local_audit_path,
+        markdown_path: paths.markdown_path,
+        metrics_path: paths.metrics_path,
+    })
+}
+
+fn collect_pipeline_stages(
+    opts: &AnalyzeOptions,
+    cfg: &CodeHealthConfig,
+) -> Result<CollectedStages> {
+    let repo_root = &opts.repo_root;
     // Stage 1: Discovery
     let files = discover_files(repo_root, &cfg.scope);
 
@@ -65,7 +111,6 @@ pub fn run_analyze(opts: &AnalyzeOptions) -> Result<AnalyzeOutput> {
     let analyses = analyze_files(repo_root, &files);
     let ast_agg = aggregate_ast_metrics(&analyses);
     let clones = compute_clones(&analyses);
-    let clone_density_pct = clones.clone_density_pct;
     let dsm = compute_dsm(&analyses);
 
     // Stage 3: Git mining & full-history org contributor active_weeks
@@ -75,110 +120,179 @@ pub fn run_analyze(opts: &AnalyzeOptions) -> Result<AnalyzeOutput> {
     let s4 = run_stage4(repo_root, &files, ast_agg.total_sloc, opts.no_sast);
 
     // Stage 4a: Agent control-flow verification & unscoped TCB boundary audit
-    let resolved_spec = resolve_spec_path(repo_root, opts.spec_override.as_deref(), &cfg);
-    let verification_receipt = if let Some(spec_path) = resolved_spec.as_ref() {
-        Some(run_agent_verification(repo_root, spec_path, None)?)
+    let (receipt, blocker) = run_stage4a_verification(opts, cfg)?;
+
+    Ok(CollectedStages {
+        analyses,
+        ast_agg,
+        clones,
+        dsm,
+        git_res,
+        s4,
+        receipt,
+        blocker,
+    })
+}
+
+fn run_stage4a_verification(
+    opts: &AnalyzeOptions,
+    cfg: &CodeHealthConfig,
+) -> Result<(Option<VerificationReceipt>, Option<String>)> {
+    let resolved_spec = resolve_spec_path(&opts.repo_root, opts.spec_override.as_deref(), cfg);
+    let receipt = if let Some(spec_path) = resolved_spec.as_ref() {
+        Some(run_agent_verification(&opts.repo_root, spec_path, None)?)
     } else {
         None
     };
+    let blocker = evaluate_agent_proof_blocker(cfg, receipt.as_ref());
+    Ok((receipt, blocker))
+}
 
-    let agent_proof_blocker = if cfg.agent_stack.require_agent_proofs {
-        match &verification_receipt {
-            None => Some(
-                "require_agent_proofs is enabled but no invariant spec (.codehealth/invariants.yaml) was found."
-                    .to_string(),
-            ),
-            Some(r) if !r.is_passing(true) => Some(format!(
-                "Agent verification receipt '{}' is not strictly passing (status={:?}, tainted={}, violated={}, boundary_violations={}).",
-                r.policy_name,
-                r.status,
-                r.tainted,
-                r.violated.len(),
-                r.boundary_violations.len()
-            )),
-            _ => None,
-        }
-    } else {
-        None
+fn evaluate_agent_proof_blocker(
+    cfg: &CodeHealthConfig,
+    receipt: Option<&VerificationReceipt>,
+) -> Option<String> {
+    if !cfg.agent_stack.require_agent_proofs {
+        return None;
+    }
+    let Some(r) = receipt else {
+        return Some(
+            "require_agent_proofs is enabled but no invariant spec (.codehealth/invariants.yaml) was found."
+                .to_string(),
+        );
     };
+    if r.is_passing(true) {
+        return None;
+    }
+    Some(format!(
+        "Agent verification receipt '{}' is not strictly passing (status={:?}, tainted={}, violated={}, boundary_violations={}).",
+        r.policy_name,
+        r.status,
+        r.tainted,
+        r.violated.len(),
+        r.boundary_violations.len()
+    ))
+}
 
-    // Load HEAD-stamped AI summary & handoff override if matching current HEAD
-    let head_summary = load_summary_for_head(repo_root);
-    let head_override = load_handoff_override(repo_root);
+fn assemble_scored_metrics(
+    opts: &AnalyzeOptions,
+    cfg: &CodeHealthConfig,
+    stages: &mut CollectedStages,
+) -> Result<CodeHealthMetrics> {
+    let mut metrics = build_base_metrics(opts, cfg, stages.ast_agg.total_sloc);
+    apply_ast_and_arch_metrics(
+        &mut metrics,
+        &stages.ast_agg,
+        stages.clones.clone_density_pct,
+        &stages.dsm,
+    );
+    apply_git_and_sast_metrics(&mut metrics, &mut stages.git_res, &stages.s4);
+    apply_summary_and_receipt_metrics(&mut metrics, &opts.repo_root, stages.receipt.as_ref());
+    apply_computed_scores(&mut metrics, &stages.ast_agg)?;
+    Ok(metrics)
+}
 
+fn build_base_metrics(
+    opts: &AnalyzeOptions,
+    cfg: &CodeHealthConfig,
+    total_sloc: usize,
+) -> CodeHealthMetrics {
     let captured_at = opts
         .captured_at_override
         .clone()
         .unwrap_or_else(|| Utc::now().to_rfc3339());
-
-    let mut metrics = CodeHealthMetrics {
+    CodeHealthMetrics {
         schema_version: "1.0".to_string(),
         captured_at,
         project_id: cfg.project_id.clone(),
         repo_slot: cfg.repo_slot.clone(),
         scope_mode: cfg.scope.mode.clone(),
         analyzer_version: ANALYZER_VERSION.to_string(),
-        total_sloc: ast_agg.total_sloc as i64,
+        total_sloc: total_sloc as i64,
         echs_score: 10.0,
         ai_friendliness_score: 10.0,
         sqale_tdr_pct: 0.0,
         remediation_minutes: 0,
-        ccog_high_risk_pct: round2(ast_agg.ccog_high_risk_pct),
-        ccog_very_high_pct: round2(ast_agg.ccog_very_high_pct),
-        unit_size_high_risk_pct: round2(ast_agg.unit_size_high_risk_pct),
-        mccabe_high_risk_pct: round2(ast_agg.mccabe_high_risk_pct),
-        clone_density_pct: round2(clone_density_pct),
-        move_to_add_ratio: round2(git_res.move_to_add_ratio),
-        dead_symbol_pct: round2(ast_agg.dead_symbol_pct),
-        short_term_churn_14d_pct: round2(git_res.short_term_churn_14d_pct),
-        red_hotspot_count: git_res.red_hotspot_count as i64,
-        red_hotspot_sloc_pct: round2(git_res.red_hotspot_sloc_pct),
-        propagation_cost_pct: round2(dsm.propagation_cost_pct),
-        cyclic_component_count: dsm.cyclic_component_count as i64,
-        temporal_coupling_pct: round2(git_res.temporal_coupling_pct),
-        ai_authored_commit_pct: round2(git_res.ai_authored_commit_pct),
-        branch_coverage_pct: s4.branch_coverage_pct.map(round2),
-        assertion_density_100loc: round2(ast_agg.assertion_density_100loc),
         // M10 mutation_score_pct is strictly reserved for Red-hotspot test-suite mutation testing (v1.1)
         mutation_score_pct: None,
-        sast_high_per_kloc: s4.sast_high_per_kloc.map(round2),
-        secrets_count: s4.secrets_count,
-        satd_per_kloc: round2(ast_agg.satd_per_kloc),
-        agent_stub_count: ast_agg.agent_stub_count,
-        hallucinated_pkg_count: s4.hallucinated_pkg_count,
-        osv_vuln_count: s4.osv_vuln_count,
-        restricted_license_count: s4.restricted_license_count,
-        agent_eval_coverage_pct: ast_agg.agent_eval_coverage_pct.map(round2),
-        type_suppression_per_kloc: ast_agg.type_suppression_per_kloc.map(round2),
-        silent_failure_count: ast_agg.silent_failure_count,
-        p50_change_size_loc: git_res.p50_change_size_loc,
-        large_change_pct: round2(git_res.large_change_pct),
-        test_cochange_pct: round2(git_res.test_cochange_pct),
-        top1_author_share_90d_pct: round2(git_res.top1_author_share_90d_pct),
-        contributors: git_res.contributors,
-        short_summary: head_summary.as_ref().and_then(|s| s.short_summary.clone()),
-        findings_summary: head_summary
-            .as_ref()
-            .and_then(|s| s.findings_summary.clone()),
-        handoff_override: head_override.is_some(),
-        handoff_override_rationale: head_override.map(|o| o.rationale),
-        agent_claims_proven_count: verification_receipt
-            .as_ref()
-            .map(|r| r.proven.len() as i64),
-        agent_claims_violated_count: verification_receipt
-            .as_ref()
-            .map(|r| r.violated.len() as i64),
-        agent_tcb_violation_count: verification_receipt
-            .as_ref()
-            .map(|r| r.boundary_violations.len() as i64),
-        agent_guard_mutation_score_pct: verification_receipt
-            .as_ref()
-            .and_then(|r| r.guard_mutation_score_pct)
-            .map(round2),
-    };
+        ..Default::default()
+    }
+}
 
+fn apply_ast_and_arch_metrics(
+    metrics: &mut CodeHealthMetrics,
+    ast_agg: &AstAggregateMetrics,
+    clone_density_pct: f64,
+    dsm: &DsmResult,
+) {
+    metrics.ccog_high_risk_pct = round2(ast_agg.ccog_high_risk_pct);
+    metrics.ccog_very_high_pct = round2(ast_agg.ccog_very_high_pct);
+    metrics.unit_size_high_risk_pct = round2(ast_agg.unit_size_high_risk_pct);
+    metrics.mccabe_high_risk_pct = round2(ast_agg.mccabe_high_risk_pct);
+    metrics.clone_density_pct = round2(clone_density_pct);
+    metrics.dead_symbol_pct = round2(ast_agg.dead_symbol_pct);
+    metrics.propagation_cost_pct = round2(dsm.propagation_cost_pct);
+    metrics.cyclic_component_count = dsm.cyclic_component_count as i64;
+    metrics.assertion_density_100loc = round2(ast_agg.assertion_density_100loc);
+    metrics.satd_per_kloc = round2(ast_agg.satd_per_kloc);
+    metrics.agent_stub_count = ast_agg.agent_stub_count;
+    metrics.agent_eval_coverage_pct = ast_agg.agent_eval_coverage_pct.map(round2);
+    metrics.type_suppression_per_kloc = ast_agg.type_suppression_per_kloc.map(round2);
+    metrics.silent_failure_count = ast_agg.silent_failure_count;
+}
+
+fn apply_git_and_sast_metrics(
+    metrics: &mut CodeHealthMetrics,
+    git_res: &mut GitMiningResult,
+    s4: &SastAndSupplyChainResult,
+) {
+    metrics.move_to_add_ratio = round2(git_res.move_to_add_ratio);
+    metrics.short_term_churn_14d_pct = round2(git_res.short_term_churn_14d_pct);
+    metrics.red_hotspot_count = git_res.red_hotspot_count as i64;
+    metrics.red_hotspot_sloc_pct = round2(git_res.red_hotspot_sloc_pct);
+    metrics.temporal_coupling_pct = round2(git_res.temporal_coupling_pct);
+    metrics.ai_authored_commit_pct = round2(git_res.ai_authored_commit_pct);
+    metrics.p50_change_size_loc = git_res.p50_change_size_loc;
+    metrics.large_change_pct = round2(git_res.large_change_pct);
+    metrics.test_cochange_pct = round2(git_res.test_cochange_pct);
+    metrics.top1_author_share_90d_pct = round2(git_res.top1_author_share_90d_pct);
+    metrics.contributors = std::mem::take(&mut git_res.contributors);
+    metrics.branch_coverage_pct = s4.branch_coverage_pct.map(round2);
+    metrics.sast_high_per_kloc = s4.sast_high_per_kloc.map(round2);
+    metrics.secrets_count = s4.secrets_count;
+    metrics.hallucinated_pkg_count = s4.hallucinated_pkg_count;
+    metrics.osv_vuln_count = s4.osv_vuln_count;
+    metrics.restricted_license_count = s4.restricted_license_count;
+}
+
+fn apply_summary_and_receipt_metrics(
+    metrics: &mut CodeHealthMetrics,
+    repo_root: &Path,
+    receipt: Option<&VerificationReceipt>,
+) {
+    // Load HEAD-stamped AI summary & handoff override if matching current HEAD
+    let head_summary = load_summary_for_head(repo_root);
+    let head_override = load_handoff_override(repo_root);
+    metrics.short_summary = head_summary.as_ref().and_then(|s| s.short_summary.clone());
+    metrics.findings_summary = head_summary
+        .as_ref()
+        .and_then(|s| s.findings_summary.clone());
+    metrics.handoff_override = head_override.is_some();
+    metrics.handoff_override_rationale = head_override.map(|o| o.rationale);
+    metrics.agent_claims_proven_count = receipt.map(|r| r.proven.len() as i64);
+    metrics.agent_claims_violated_count = receipt.map(|r| r.violated.len() as i64);
+    metrics.agent_tcb_violation_count = receipt.map(|r| r.boundary_violations.len() as i64);
+    metrics.agent_guard_mutation_score_pct = receipt
+        .and_then(|r| r.guard_mutation_score_pct)
+        .map(round2);
+}
+
+fn apply_computed_scores(
+    metrics: &mut CodeHealthMetrics,
+    ast_agg: &AstAggregateMetrics,
+) -> Result<()> {
     let scores = compute_scores(&ScoreInputs {
-        metrics: &metrics,
+        metrics,
         high_ccog_fn_count: ast_agg.high_ccog_fn_count,
         high_size_fn_count: ast_agg.high_size_fn_count,
         total_satd: ast_agg.total_satd,
@@ -187,36 +301,8 @@ pub fn run_analyze(opts: &AnalyzeOptions) -> Result<AnalyzeOutput> {
     metrics.ai_friendliness_score = scores.ai_friendliness_score;
     metrics.sqale_tdr_pct = scores.sqale_tdr_pct;
     metrics.remediation_minutes = scores.remediation_minutes;
-
-    validate(&metrics).context("generated CodeHealthMetrics failed schema validation")?;
-
-    let handoff_gate = evaluate_handoff_gate(&metrics);
-
-    // Stage 5: Write local reports
-    let paths = write_reports(
-        repo_root,
-        &ReportContext {
-            metrics: &metrics,
-            handoff_gate: &handoff_gate,
-            agent_proof_blocker: agent_proof_blocker.as_deref(),
-            analyses: &analyses,
-            hotspots: &git_res.hotspots,
-            clone_pairs: &clones.pairs,
-            architecture_cycles: &dsm.cycles,
-            secret_findings: &s4.secret_findings,
-            receipt: verification_receipt.as_ref(),
-        },
-    )?;
-
-    Ok(AnalyzeOutput {
-        metrics,
-        handoff_gate,
-        agent_proof_blocker,
-        verification_receipt,
-        local_audit_path: paths.local_audit_path,
-        markdown_path: paths.markdown_path,
-        metrics_path: paths.metrics_path,
-    })
+    validate(metrics).context("generated CodeHealthMetrics failed schema validation")?;
+    Ok(())
 }
 
 /// Standalone agent verification entrypoint (Stage 4a only).
@@ -254,71 +340,117 @@ pub async fn run_backfill(
 
     let cfg = config::load_or_default(repo_root)?;
     let mut emitted = 0usize;
-
     for (week_monday, (commit_sha, commit_ts)) in weekly_commits {
-        let wt_dir = std::env::temp_dir().join(format!(
-            "codehealth-backfill-{}-{}",
-            std::process::id(),
-            &commit_sha[..commit_sha.len().min(12)]
-        ));
-        let _ = std::fs::remove_dir_all(&wt_dir);
-
-        let add_status = Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "--detach",
-                wt_dir.to_string_lossy().as_ref(),
-                &commit_sha,
-            ])
-            .current_dir(repo_root)
-            .output()
-            .context("failed to spawn git worktree add")?;
-        if !add_status.status.success() {
-            bail!(
-                "git worktree add failed for {commit_sha}: {}",
-                String::from_utf8_lossy(&add_status.stderr)
-            );
-        }
-
-        // Copy current config into the detached worktree so project_id/repo_slot/scope match
-        let _ = config::save(&wt_dir, &cfg);
-
-        let analysis_res = run_analyze(&AnalyzeOptions {
-            repo_root: wt_dir.clone(),
-            no_sast: true,
-            spec_override: None,
-            captured_at_override: Some(commit_ts.clone()),
-        });
-
-        // Always clean up detached worktree
-        let _ = Command::new("git")
-            .args([
-                "worktree",
-                "remove",
-                "--force",
-                wt_dir.to_string_lossy().as_ref(),
-            ])
-            .current_dir(repo_root)
-            .output();
-        let _ = std::fs::remove_dir_all(&wt_dir);
-
-        let output = analysis_res?;
-        if !dry_run {
-            let idem_key = format!(
-                "{}:{}:{}:{}",
-                output.metrics.project_id, output.metrics.repo_slot, week_monday, commit_sha
-            );
-            let record = to_outbound_record(&output.metrics, idem_key)
-                .context("failed to build OutboundRecord")?;
-            sink.publish(&record)
-                .await
-                .with_context(|| format!("failed to publish backfill snapshot for week {week_monday}"))?;
-        }
+        process_backfill_week(
+            repo_root,
+            &cfg,
+            &week_monday,
+            &commit_sha,
+            &commit_ts,
+            sink,
+            dry_run,
+        )
+        .await?;
         emitted += 1;
     }
 
     Ok(emitted)
+}
+
+async fn process_backfill_week(
+    repo_root: &Path,
+    cfg: &CodeHealthConfig,
+    week_monday: &str,
+    commit_sha: &str,
+    commit_ts: &str,
+    sink: &dyn RecordSink,
+    dry_run: bool,
+) -> Result<()> {
+    let output = analyze_commit_in_worktree(repo_root, cfg, commit_sha, commit_ts)?;
+    if !dry_run {
+        publish_backfill_snapshot(sink, &output.metrics, week_monday, commit_sha).await?;
+    }
+    Ok(())
+}
+
+fn analyze_commit_in_worktree(
+    repo_root: &Path,
+    cfg: &CodeHealthConfig,
+    commit_sha: &str,
+    commit_ts: &str,
+) -> Result<AnalyzeOutput> {
+    let wt_dir = std::env::temp_dir().join(format!(
+        "codehealth-backfill-{}-{}",
+        std::process::id(),
+        &commit_sha[..commit_sha.len().min(12)]
+    ));
+    add_detached_worktree(repo_root, &wt_dir, commit_sha)?;
+
+    // Copy current config into the detached worktree so project_id/repo_slot/scope match
+    let _ = config::save(&wt_dir, cfg);
+
+    let analysis_res = run_analyze(&AnalyzeOptions {
+        repo_root: wt_dir.clone(),
+        no_sast: true,
+        spec_override: None,
+        captured_at_override: Some(commit_ts.to_string()),
+    });
+
+    cleanup_worktree(repo_root, &wt_dir);
+    analysis_res
+}
+
+fn add_detached_worktree(repo_root: &Path, wt_dir: &Path, commit_sha: &str) -> Result<()> {
+    let _ = std::fs::remove_dir_all(wt_dir);
+    let add_status = Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "--detach",
+            wt_dir.to_string_lossy().as_ref(),
+            commit_sha,
+        ])
+        .current_dir(repo_root)
+        .output()
+        .context("failed to spawn git worktree add")?;
+    if !add_status.status.success() {
+        bail!(
+            "git worktree add failed for {commit_sha}: {}",
+            String::from_utf8_lossy(&add_status.stderr)
+        );
+    }
+    Ok(())
+}
+
+fn cleanup_worktree(repo_root: &Path, wt_dir: &Path) {
+    let _ = Command::new("git")
+        .args([
+            "worktree",
+            "remove",
+            "--force",
+            wt_dir.to_string_lossy().as_ref(),
+        ])
+        .current_dir(repo_root)
+        .output();
+    let _ = std::fs::remove_dir_all(wt_dir);
+}
+
+async fn publish_backfill_snapshot(
+    sink: &dyn RecordSink,
+    metrics: &CodeHealthMetrics,
+    week_monday: &str,
+    commit_sha: &str,
+) -> Result<()> {
+    let idem_key = format!(
+        "{}:{}:{}:{}",
+        metrics.project_id, metrics.repo_slot, week_monday, commit_sha
+    );
+    let record =
+        to_outbound_record(metrics, idem_key).context("failed to build OutboundRecord")?;
+    sink.publish(&record)
+        .await
+        .with_context(|| format!("failed to publish backfill snapshot for week {week_monday}"))?;
+    Ok(())
 }
 
 fn select_latest_weekly_commits(
@@ -338,28 +470,8 @@ fn select_latest_weekly_commits(
     let mut by_week: BTreeMap<String, (DateTime<Utc>, String, String)> = BTreeMap::new();
     let raw = String::from_utf8_lossy(&output.stdout);
     for line in raw.lines() {
-        let Some((sha, ts_str)) = line.split_once('\0') else {
-            continue;
-        };
-        let Ok(dt_fixed) = DateTime::parse_from_rfc3339(ts_str.trim()) else {
-            continue;
-        };
-        let dt = dt_fixed.with_timezone(&Utc);
-        if dt < cutoff {
-            continue;
-        }
-        let date = dt.date_naive();
-        let monday = date - Duration::days(date.weekday().num_days_from_monday() as i64);
-        let week_key = monday.format("%Y-%m-%d").to_string();
-
-        match by_week.get(&week_key) {
-            Some((existing_dt, _, _)) if *existing_dt >= dt => {}
-            _ => {
-                by_week.insert(
-                    week_key,
-                    (dt, sha.trim().to_string(), dt.to_rfc3339()),
-                );
-            }
+        if let Some((week_key, dt, sha)) = parse_commit_if_recent(line, cutoff) {
+            upsert_latest_week_commit(&mut by_week, week_key, dt, sha);
         }
     }
 
@@ -367,4 +479,39 @@ fn select_latest_weekly_commits(
         .into_iter()
         .map(|(k, (_, sha, ts))| (k, (sha, ts)))
         .collect())
+}
+
+fn parse_commit_if_recent(
+    line: &str,
+    cutoff: DateTime<Utc>,
+) -> Option<(String, DateTime<Utc>, String)> {
+    let (sha, ts_str) = line.split_once('\0')?;
+    let dt = DateTime::parse_from_rfc3339(ts_str.trim())
+        .ok()?
+        .with_timezone(&Utc);
+    if dt < cutoff {
+        return None;
+    }
+    let date = dt.date_naive();
+    let monday = date - Duration::days(date.weekday().num_days_from_monday() as i64);
+    Some((
+        monday.format("%Y-%m-%d").to_string(),
+        dt,
+        sha.trim().to_string(),
+    ))
+}
+
+fn upsert_latest_week_commit(
+    by_week: &mut BTreeMap<String, (DateTime<Utc>, String, String)>,
+    week_key: String,
+    dt: DateTime<Utc>,
+    sha: String,
+) {
+    let is_newer = by_week
+        .get(&week_key)
+        .map(|(existing_dt, _, _)| dt > *existing_dt)
+        .unwrap_or(true);
+    if is_newer {
+        by_week.insert(week_key, (dt, sha, dt.to_rfc3339()));
+    }
 }

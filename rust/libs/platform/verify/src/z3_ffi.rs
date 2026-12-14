@@ -87,109 +87,127 @@ pub fn check_solver_ready() -> Result<String, String> {
     }
 }
 
+struct Z3Session {
+    ctx: Z3Context,
+    solver: Z3Solver,
+}
+
+impl Z3Session {
+    fn new(timeout_ms: u32) -> Result<Self, String> {
+        let c_timeout_key = CString::new("timeout").map_err(|e| e.to_string())?;
+        let c_timeout_val = CString::new(timeout_ms.to_string()).map_err(|e| e.to_string())?;
+        unsafe {
+            let cfg = Z3_mk_config();
+            if cfg.is_null() {
+                return Err("Z3_mk_config returned null".to_string());
+            }
+            Z3_set_param_value(cfg, c_timeout_key.as_ptr(), c_timeout_val.as_ptr());
+            let ctx = Z3_mk_context(cfg);
+            Z3_del_config(cfg);
+            if ctx.is_null() {
+                return Err("Z3_mk_context returned null".to_string());
+            }
+            Z3_set_error_handler(ctx, Some(silent_error_handler));
+            let solver = Z3_mk_solver(ctx);
+            Z3_solver_inc_ref(ctx, solver);
+            Ok(Self { ctx, solver })
+        }
+    }
+
+    unsafe fn last_error(&self) -> Option<String> {
+        let err = unsafe { Z3_get_error_code(self.ctx) };
+        if err == 0 {
+            return None;
+        }
+        let msg_ptr = unsafe { Z3_get_error_msg(self.ctx, err) };
+        if msg_ptr.is_null() {
+            return Some(format!("Z3 error code {err}"));
+        }
+        Some(unsafe { CStr::from_ptr(msg_ptr) }.to_string_lossy().into_owned())
+    }
+
+    unsafe fn extract_model_string(&self) -> String {
+        let model = unsafe { Z3_solver_get_model(self.ctx, self.solver) };
+        if model.is_null() {
+            return String::new();
+        }
+        unsafe { Z3_model_inc_ref(self.ctx, model) };
+        let s_ptr = unsafe { Z3_model_to_string(self.ctx, model) };
+        let raw = if s_ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(s_ptr) }.to_string_lossy().into_owned()
+        };
+        unsafe { Z3_model_dec_ref(self.ctx, model) };
+        raw
+    }
+}
+
+impl Drop for Z3Session {
+    fn drop(&mut self) {
+        unsafe {
+            Z3_solver_dec_ref(self.ctx, self.solver);
+            Z3_del_context(self.ctx);
+        }
+    }
+}
+
 /// Evaluates an SMT-LIB2 assertion script using the embedded statically-linked Z3 solver.
 pub fn check_smt2(smt2: &str, timeout_ms: u32) -> Result<SmtOutcome, String> {
-    let c_timeout_key = CString::new("timeout").map_err(|e| e.to_string())?;
-    let c_timeout_val = CString::new(timeout_ms.to_string()).map_err(|e| e.to_string())?;
     let c_smt = CString::new(smt2).map_err(|e| format!("NUL byte in SMT-LIB2 input: {e}"))?;
+    let session = Z3Session::new(timeout_ms)?;
 
     unsafe {
-        let cfg = Z3_mk_config();
-        if cfg.is_null() {
-            return Err("Z3_mk_config returned null".to_string());
-        }
-        Z3_set_param_value(cfg, c_timeout_key.as_ptr(), c_timeout_val.as_ptr());
-        let ctx = Z3_mk_context(cfg);
-        Z3_del_config(cfg);
-        if ctx.is_null() {
-            return Err("Z3_mk_context returned null".to_string());
-        }
-        Z3_set_error_handler(ctx, Some(silent_error_handler));
-
-        let solver = Z3_mk_solver(ctx);
-        Z3_solver_inc_ref(ctx, solver);
-        Z3_solver_from_string(ctx, solver, c_smt.as_ptr());
-
-        let err = Z3_get_error_code(ctx);
-        if err != 0 {
-            let msg_ptr = Z3_get_error_msg(ctx, err);
-            let msg = if msg_ptr.is_null() {
-                format!("Z3 error code {err}")
-            } else {
-                CStr::from_ptr(msg_ptr).to_string_lossy().into_owned()
-            };
-            Z3_solver_dec_ref(ctx, solver);
-            Z3_del_context(ctx);
+        Z3_solver_from_string(session.ctx, session.solver, c_smt.as_ptr());
+        if let Some(msg) = session.last_error() {
             return Err(format!("Z3 parse/assert error: {msg}"));
         }
-
-        let res = Z3_solver_check(ctx, solver);
-        let outcome = if res == Z3_L_FALSE {
-            SmtOutcome::Unsat
-        } else if res == Z3_L_TRUE {
-            let model = Z3_solver_get_model(ctx, solver);
-            let raw_model = if model.is_null() {
-                String::new()
-            } else {
-                Z3_model_inc_ref(ctx, model);
-                let s_ptr = Z3_model_to_string(ctx, model);
-                let s = if s_ptr.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(s_ptr).to_string_lossy().into_owned()
-                };
-                Z3_model_dec_ref(ctx, model);
-                s
-            };
-            let ints = parse_z3_model_ints(&raw_model);
-            SmtOutcome::Sat { ints, raw_model }
-        } else {
-            SmtOutcome::Unknown("Z3 returned l_undef (timeout or incomplete)".to_string())
-        };
-
-        Z3_solver_dec_ref(ctx, solver);
-        Z3_del_context(ctx);
-        Ok(outcome)
+        let res = Z3_solver_check(session.ctx, session.solver);
+        Ok(interpret_z3_result(&session, res))
     }
+}
+
+unsafe fn interpret_z3_result(session: &Z3Session, res: c_int) -> SmtOutcome {
+    if res == Z3_L_FALSE {
+        return SmtOutcome::Unsat;
+    }
+    if res != Z3_L_TRUE {
+        return SmtOutcome::Unknown("Z3 returned l_undef (timeout or incomplete)".to_string());
+    }
+    let raw_model = unsafe { session.extract_model_string() };
+    let ints = parse_z3_model_ints(&raw_model);
+    SmtOutcome::Sat { ints, raw_model }
 }
 
 /// Parses `Z3_model_to_string` output (both `x -> 3` and `(define-fun x () Int 3)` formats).
 fn parse_z3_model_ints(raw: &str) -> BTreeMap<String, i64> {
     let mut out = BTreeMap::new();
-    // Format 1: `var -> 12` or `var -> (- 3)`
-    let arrow_re =
-        regex::Regex::new(r"(?m)^\s*([A-Za-z0-9_.:@$-]+)\s*->\s*(?:\(\s*-\s*(\d+)\s*\)|(-?\d+))\s*$")
-            .expect("valid regex");
-    for cap in arrow_re.captures_iter(raw) {
-        let name = cap[1].to_string();
-        if let Some(neg) = cap.get(2) {
-            if let Ok(v) = neg.as_str().parse::<i64>() {
-                out.insert(name, -v);
-            }
-        } else if let Some(val) = cap.get(3) {
-            if let Ok(v) = val.as_str().parse::<i64>() {
-                out.insert(name, v);
-            }
-        }
-    }
-    // Format 2: `(define-fun var () Int 12)` or `(define-fun var () Int (- 3))`
+    let arrow_re = regex::Regex::new(
+        r"(?m)^\s*([A-Za-z0-9_.:@$-]+)\s*->\s*(?:\(\s*-\s*(\d+)\s*\)|(-?\d+))\s*$",
+    )
+    .expect("valid regex");
     let def_re = regex::Regex::new(
         r"(?s)\(define-fun\s+\|?([A-Za-z0-9_.:@$-]+)\|?\s+\(\)\s+Int\s+(?:\(\s*-\s*(\d+)\s*\)|(-?\d+))\s*\)",
     )
     .expect("valid regex");
-    for cap in def_re.captures_iter(raw) {
-        let name = cap[1].to_string();
-        if let Some(neg) = cap.get(2) {
-            if let Ok(v) = neg.as_str().parse::<i64>() {
-                out.insert(name, -v);
-            }
-        } else if let Some(val) = cap.get(3) {
-            if let Ok(v) = val.as_str().parse::<i64>() {
-                out.insert(name, v);
-            }
+    collect_model_captures(&arrow_re, raw, &mut out);
+    collect_model_captures(&def_re, raw, &mut out);
+    out
+}
+
+fn collect_model_captures(re: &regex::Regex, raw: &str, out: &mut BTreeMap<String, i64>) {
+    for cap in re.captures_iter(raw) {
+        if let Some(val) = parse_signed_capture(&cap) {
+            out.insert(cap[1].to_string(), val);
         }
     }
-    out
+}
+
+fn parse_signed_capture(cap: &regex::Captures<'_>) -> Option<i64> {
+    if let Some(neg) = cap.get(2) {
+        return neg.as_str().parse::<i64>().ok().map(|v| -v);
+    }
+    cap.get(3)?.as_str().parse::<i64>().ok()
 }
 
 #[cfg(test)]

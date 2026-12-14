@@ -1,14 +1,12 @@
-use crate::ast_engine::FileAnalysis;
+pub use crate::ast_types::StatementBlock;
+use crate::ast_types::FileAnalysis;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StatementBlock {
-    pub text: String,
-    pub start_line: usize,
-    pub end_line: usize,
-}
+const COMMENT_PREFIXES: &[&str] = &["//", "#", "/*", "*"];
+
+type BlockLoc<'a> = (&'a str, usize, usize, usize);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClonePair {
@@ -30,54 +28,12 @@ pub struct CloneResult {
 /// M3: Computes statement-block clone density percentage AND concrete duplicated block pairs
 /// across non-test source files.
 pub fn compute_clones(analyses: &[FileAnalysis]) -> CloneResult {
-    let mut total_sloc = 0usize;
-    let mut occurrences: HashMap<String, Vec<(&str, usize, usize, usize)>> = HashMap::new();
-
-    for file in analyses {
-        if file.is_test || !file.language.is_supported_ast() {
-            continue;
-        }
-        total_sloc += file.sloc;
-        for block in &file.statement_blocks {
-            let line_count = block.text.lines().count();
-            if line_count < 5 {
-                continue;
-            }
-            let hash = hash_block(&block.text);
-            occurrences.entry(hash).or_default().push((
-                file.path.as_str(),
-                block.start_line,
-                block.end_line,
-                line_count,
-            ));
-        }
-    }
-
+    let (total_sloc, occurrences) = collect_block_occurrences(analyses);
     if total_sloc == 0 {
         return CloneResult::default();
     }
 
-    let mut cloned_lines = 0usize;
-    let mut pairs = Vec::new();
-    for locs in occurrences.values() {
-        if locs.len() >= 2 {
-            let sloc = locs[0].3;
-            cloned_lines += (locs.len() - 1) * sloc;
-            let anchor = locs[0];
-            for dup in locs.iter().skip(1) {
-                pairs.push(ClonePair {
-                    sloc,
-                    file_a: anchor.0.to_string(),
-                    start_a: anchor.1,
-                    end_a: anchor.2,
-                    file_b: dup.0.to_string(),
-                    start_b: dup.1,
-                    end_b: dup.2,
-                });
-            }
-        }
-    }
-
+    let (cloned_lines, mut pairs) = build_clone_pairs(&occurrences);
     pairs.sort_by(|a, b| {
         b.sloc
             .cmp(&a.sloc)
@@ -92,6 +48,68 @@ pub fn compute_clones(analyses: &[FileAnalysis]) -> CloneResult {
     }
 }
 
+fn collect_block_occurrences<'a>(
+    analyses: &'a [FileAnalysis],
+) -> (usize, HashMap<String, Vec<BlockLoc<'a>>>) {
+    let mut total_sloc = 0usize;
+    let mut occurrences: HashMap<String, Vec<BlockLoc<'a>>> = HashMap::new();
+    for file in analyses {
+        if file.is_test || !file.language.is_supported_ast() {
+            continue;
+        }
+        total_sloc += file.sloc;
+        collect_file_blocks(file, &mut occurrences);
+    }
+    (total_sloc, occurrences)
+}
+
+fn collect_file_blocks<'a>(
+    file: &'a FileAnalysis,
+    occurrences: &mut HashMap<String, Vec<BlockLoc<'a>>>,
+) {
+    for block in &file.statement_blocks {
+        let line_count = block.text.lines().count();
+        if line_count < 5 {
+            continue;
+        }
+        let hash = hash_block(&block.text);
+        occurrences.entry(hash).or_default().push((
+            file.path.as_str(),
+            block.start_line,
+            block.end_line,
+            line_count,
+        ));
+    }
+}
+
+fn build_clone_pairs(occurrences: &HashMap<String, Vec<BlockLoc<'_>>>) -> (usize, Vec<ClonePair>) {
+    let mut cloned_lines = 0usize;
+    let mut pairs = Vec::new();
+    for locs in occurrences.values() {
+        if locs.len() >= 2 {
+            cloned_lines += append_pairs_for_locs(locs, &mut pairs);
+        }
+    }
+    (cloned_lines, pairs)
+}
+
+fn append_pairs_for_locs(locs: &[BlockLoc<'_>], pairs: &mut Vec<ClonePair>) -> usize {
+    let anchor = locs[0];
+    let sloc = anchor.3;
+    for dup in locs.iter().skip(1) {
+        pairs.push(ClonePair {
+            sloc,
+            file_a: anchor.0.to_string(),
+            start_a: anchor.1,
+            end_a: anchor.2,
+            file_b: dup.0.to_string(),
+            start_b: dup.1,
+            end_b: dup.2,
+        });
+    }
+    (locs.len() - 1) * sloc
+}
+
 /// Thin wrapper returning only M3 clone density %.
 pub fn compute_clone_density_pct(analyses: &[FileAnalysis]) -> f64 {
     compute_clones(analyses).clone_density_pct
@@ -103,28 +121,28 @@ pub fn extract_statement_blocks(source: &str) -> Vec<StatementBlock> {
     let mut current: Vec<(usize, String)> = Vec::new();
 
     for (idx, line) in source.lines().enumerate() {
-        let line_no = idx + 1;
         let trimmed = line.trim();
-        let is_comment = trimmed.starts_with("//")
-            || trimmed.starts_with('#')
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with('*');
-        if trimmed.is_empty() || is_comment {
-            if current.len() >= 5 {
-                push_chunks(&current, &mut blocks);
-            }
-            current.clear();
+        if trimmed.is_empty() || is_comment_line(trimmed) {
+            flush_chunks(&mut current, &mut blocks);
             continue;
         }
         let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-        current.push((line_no, normalized));
+        current.push((idx + 1, normalized));
     }
 
-    if current.len() >= 5 {
-        push_chunks(&current, &mut blocks);
-    }
-
+    flush_chunks(&mut current, &mut blocks);
     blocks
+}
+
+fn is_comment_line(trimmed: &str) -> bool {
+    COMMENT_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn flush_chunks(current: &mut Vec<(usize, String)>, out: &mut Vec<StatementBlock>) {
+    if current.len() >= 5 {
+        push_chunks(current, out);
+    }
+    current.clear();
 }
 
 fn push_chunks(lines: &[(usize, String)], out: &mut Vec<StatementBlock>) {

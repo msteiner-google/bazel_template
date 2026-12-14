@@ -23,6 +23,8 @@ impl MutantSuiteReport {
     }
 }
 
+const IGNORED_MUTANT_SUFFIXES: &[&str] = &[".md", ".txt", "__init__.py"];
+
 /// Runs all fail-closed negative mutant fixtures listed in `spec.mutants.paths`.
 /// Every mutant MUST trigger at least one Z3 control-flow violation OR TCB boundary violation;
 /// any mutant that silently passes is reported in `survived`.
@@ -31,52 +33,11 @@ pub fn run_mutant_suite(repo_root: &Path, spec: &InvariantSpec) -> MutantSuiteRe
     let mut report = MutantSuiteReport::default();
 
     for path in files {
-        let Ok(rel) = path.strip_prefix(repo_root) else {
-            continue;
-        };
-        let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        if rel_posix.ends_with(".md") || rel_posix.ends_with(".txt") || rel_posix.ends_with("__init__.py") {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some((rel_posix, content)) = load_mutant_source(repo_root, &path) else {
             continue;
         };
         report.total += 1;
-
-        let mut was_rejected = false;
-
-        // 1. Check boundary rules against the mutant (treating the mutant as if placed in a protected path)
-        let mut synthetic_files = BTreeSet::new();
-        synthetic_files.insert(rel_posix.clone());
-        let mut edges = extract_file_edges(&rel_posix, &content, &synthetic_files);
-        if let Some(first_protected) = spec
-            .boundaries
-            .first()
-            .and_then(|b| b.protected_paths.first())
-        {
-            let prefix = first_protected
-                .trim_end_matches("**")
-                .trim_end_matches('*')
-                .trim_end_matches('/');
-            if !prefix.is_empty() && !rel_posix.starts_with(prefix) {
-                edges.file = format!("{prefix}/{rel_posix}");
-            }
-        }
-        if !audit_boundaries(&spec.boundaries, &[edges]).is_empty() {
-            was_rejected = true;
-        }
-
-        // 2. Check Petri IR + Z3 verification against control_flow spec
-        if !was_rejected {
-            if let Some(ir) = extract_single_file_ir(&path, &rel_posix, &content, spec) {
-                let solver_rep = verify_petri_net(&ir, &spec.control_flow);
-                if !solver_rep.violated.is_empty() || !ir.static_violations.is_empty() {
-                    was_rejected = true;
-                }
-            }
-        }
-
-        if was_rejected {
+        if is_mutant_rejected(&path, &rel_posix, &content, spec) {
             report.rejected += 1;
         } else {
             report.survived.push(rel_posix);
@@ -84,4 +45,56 @@ pub fn run_mutant_suite(repo_root: &Path, spec: &InvariantSpec) -> MutantSuiteRe
     }
 
     report
+}
+
+fn load_mutant_source(repo_root: &Path, path: &Path) -> Option<(String, String)> {
+    let rel = path.strip_prefix(repo_root).ok()?;
+    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+    if IGNORED_MUTANT_SUFFIXES
+        .iter()
+        .any(|suffix| rel_posix.ends_with(suffix))
+    {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    Some((rel_posix, content))
+}
+
+fn is_mutant_rejected(path: &Path, rel_posix: &str, content: &str, spec: &InvariantSpec) -> bool {
+    rejected_by_boundaries(rel_posix, content, spec)
+        || rejected_by_control_flow(path, rel_posix, content, spec)
+}
+
+fn rejected_by_boundaries(rel_posix: &str, content: &str, spec: &InvariantSpec) -> bool {
+    let mut synthetic_files = BTreeSet::new();
+    synthetic_files.insert(rel_posix.to_string());
+    let mut edges = extract_file_edges(rel_posix, content, &synthetic_files);
+    if let Some(prefix) = first_protected_prefix(spec) {
+        if !rel_posix.starts_with(prefix) {
+            edges.file = format!("{prefix}/{rel_posix}");
+        }
+    }
+    !audit_boundaries(&spec.boundaries, &[edges]).is_empty()
+}
+
+fn first_protected_prefix(spec: &InvariantSpec) -> Option<&str> {
+    let raw = spec.boundaries.first()?.protected_paths.first()?;
+    let prefix = raw
+        .trim_end_matches("**")
+        .trim_end_matches('*')
+        .trim_end_matches('/');
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+fn rejected_by_control_flow(
+    path: &Path,
+    rel_posix: &str,
+    content: &str,
+    spec: &InvariantSpec,
+) -> bool {
+    let Some(ir) = extract_single_file_ir(path, rel_posix, content, spec) else {
+        return false;
+    };
+    let solver_rep = verify_petri_net(&ir, &spec.control_flow);
+    !solver_rep.violated.is_empty() || !ir.static_violations.is_empty()
 }

@@ -1,9 +1,43 @@
-use crate::petri_ir::{PetriNetIr, RouterNode, StateWrite, Transition, sanitize_ident};
+use super::{
+    DEFAULT_SKIP_DIRS, add_state_write, collect_repo_files, contains_any, simple_transition,
+};
+use crate::petri_ir::{PetriNetIr, RouterNode, sanitize_ident};
 use crate::spec::{AxiomKind, InvariantSpec};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use walkdir::WalkDir;
+
+const CUSTOM_FN_EXTENSIONS: &[&str] = &["py", "ts", "tsx", "js", "go", "java"];
+
+const DYNAMIC_CONCURRENCY_MARKERS: &[&str] = &["create_task", "TaskGroup", "ThreadPoolExecutor"];
+
+const OPAQUE_DISPATCH_MARKERS: &[&str] = &["getattr(", "eval(", "exec("];
+
+const LOCK_CHECK_MARKERS: &[&str] = &[
+    "already_committed",
+    "committed",
+    "idempotency",
+    "has_committed",
+    "executed_turns",
+];
+
+const LOCK_ABORT_MARKERS: &[&str] = &["return", "raise"];
+
+const LOCK_SET_MARKERS: &[&str] = &["= True", "= true", ".add(", "committed["];
+
+const ROUTER_FALLBACK_NAMES: &[&str] = &["_unknown", "fallback", "default", "escalate"];
+
+const WHILE_TRUE_MARKERS: &[&str] = &["while True:", "while (true)"];
+
+const LOOP_BOUND_MARKERS: &[&str] = &[
+    "max_retries",
+    "max_iterations",
+    "attempts >=",
+    "attempts >",
+    "retries >=",
+];
+
+type NonLocalLockSites = BTreeMap<String, Vec<(String, String, bool)>>;
 
 /// Scans all non-mutant source files in `repo_root` and lowers custom routers, custom workflow
 /// nodes, hidden state writes, internal concurrency, retry loops, and hand-written locks into `ir`.
@@ -12,37 +46,7 @@ pub fn refine_ir_with_repo_functions(
     spec: &InvariantSpec,
     ir: &mut PetriNetIr,
 ) {
-    let mut files = Vec::new();
-    for entry in WalkDir::new(repo_root)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                ".git" | "node_modules" | "target" | ".venv" | "__pycache__" | "dist" | ".codehealth"
-            )
-        })
-        .flatten()
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(repo_root) else {
-            continue;
-        };
-        let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        if rel_posix.contains("mutants/") || rel_posix.starts_with("tests/") {
-            continue;
-        }
-        if matches!(
-            entry.path().extension().and_then(|e| e.to_str()),
-            Some("py" | "ts" | "tsx" | "js" | "go" | "java")
-        ) {
-            files.push((rel_posix, entry.path().to_path_buf()));
-        }
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
+    let files = collect_repo_files(repo_root, DEFAULT_SKIP_DIRS, CUSTOM_FN_EXTENSIONS, true);
     for (rel_posix, path) in files {
         if let Ok(source) = std::fs::read_to_string(&path) {
             refine_ir_with_source(&rel_posix, &source, spec, ir);
@@ -65,129 +69,194 @@ pub fn refine_ir_with_source(
         .collect();
 
     let functions = extract_function_blocks(source);
-    let mut non_local_lock_sites: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
+    let mut non_local_lock_sites: NonLocalLockSites = BTreeMap::new();
 
     for (fn_name, sig, body) in &functions {
-        // 1. Custom router lowering (Literal[...] / return "literal" vs dynamic return state[...])
-        if is_router_function(fn_name, sig, body, ir) {
-            lower_custom_router(fn_name, sig, body, ir);
-        }
-
-        // 2. Hidden state writes & tracked side-effect calls inside custom workflow nodes
-        let writes = extract_state_writes(body);
-        let calls_tools: Vec<String> = tracked_tools
-            .iter()
-            .filter(|tool| body.contains(&format!("{tool}(")))
-            .map(|s| s.to_string())
-            .collect();
-
-        for t in &mut ir.transitions {
-            if t.id == *fn_name || t.label == *fn_name {
-                for key in &writes {
-                    if !t.state_writes.iter().any(|sw| sw.key == *key) {
-                        t.state_writes.push(StateWrite {
-                            key: key.clone(),
-                            commutative_reducer: false,
-                        });
-                    }
-                }
-                if t.tool.is_none() && calls_tools.len() == 1 {
-                    t.tool = Some(calls_tools[0].clone());
-                }
-            }
-        }
-
-        // 3. Hidden internal concurrency
-        let has_dynamic_conc = body.contains("create_task")
-            || body.contains("TaskGroup")
-            || body.contains("ThreadPoolExecutor")
-            || (body.contains("for ") && body.contains("go func"));
-        if has_dynamic_conc {
-            ir.push_taint("opaque_internal_concurrency");
-            ir.push_unverified(format!(
-                "{rel_posix}:{fn_name}: dynamic internal concurrency cannot be statically bounded"
-            ));
-        } else if let Some(branches) = extract_static_gather_branches(body) {
-            // Static asyncio.gather(a(), b()) / Promise.all([a(), b()]) -> parallel Petri branches
-            lower_static_parallel_gather(fn_name, &branches, ir);
-        }
-
-        // 4. Hidden internal retry loops
-        if is_unbounded_while_true(body) {
-            ir.static_violations.push((
-                format!("unbounded_internal_loop:{fn_name}"),
-                format!("{rel_posix}:{fn_name}: `while True` loop lacks a static iteration bound"),
-            ));
-        }
-
-        // 5. Hand-written locks vs at-most-once guards
-        if let Some(lock_analysis) = analyze_lock_usage(body, &calls_tools) {
-            match lock_analysis {
-                LockUsage::FunctionLocal { lock_var, tool } => {
-                    ir.static_violations.push((
-                        format!("function_local_lock:{fn_name}"),
-                        format!(
-                            "{rel_posix}:{fn_name}: lock '{lock_var}' is instantiated inside function body guarding '{tool}' (every call gets a fresh lock)"
-                        ),
-                    ));
-                }
-                LockUsage::SharedMutexOnly { lock_var, tool } => {
-                    // Model as a REUSABLE mutex (acquired on entry, released on exit):
-                    // Z3 will still catch sequential double-commits on G4!
-                    let mutex_place = format!("reusable_mutex_{}", sanitize_ident(&lock_var));
-                    ir.add_place(mutex_place.clone(), 1);
-                    for t in &mut ir.transitions {
-                        if t.id == *fn_name || t.tool.as_deref() == Some(tool.as_str()) {
-                            if !t.inputs.iter().any(|(p, _)| p == &mutex_place) {
-                                t.inputs.push((mutex_place.clone(), 1));
-                                t.outputs.push((mutex_place.clone(), 1));
-                            }
-                        }
-                    }
-                }
-                LockUsage::SharedWithPerTurnGuard { lock_var, tool } => {
-                    non_local_lock_sites
-                        .entry(tool)
-                        .or_default()
-                        .push((lock_var, format!("{rel_posix}:{fn_name}"), true));
-                }
-            }
-        }
-
-        // 6. Opaque dynamic dispatch (`getattr`, `eval`, `exec`, dynamic registry call)
-        let is_opaque = body.contains("getattr(") || body.contains("eval(") || body.contains("exec(");
-        let covered_by_axiom = spec.axioms.iter().any(|a| {
-            a.kind == AxiomKind::OpaqueNodeContract
-                && (a.target.ends_with(&format!(":{fn_name}")) || a.target == *fn_name)
-        });
-        if is_opaque && !covered_by_axiom {
-            ir.push_taint("opaque_custom_node");
-            ir.push_unverified(format!(
-                "{rel_posix}:{fn_name}: opaque dynamic dispatch requires an out-of-band axiom"
-            ));
-        }
+        refine_single_function(
+            rel_posix,
+            fn_name,
+            sig,
+            body,
+            &tracked_tools,
+            spec,
+            ir,
+            &mut non_local_lock_sites,
+        );
     }
 
+    inject_shared_lock_permits(non_local_lock_sites, spec, ir);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_single_function(
+    rel_posix: &str,
+    fn_name: &str,
+    sig: &str,
+    body: &str,
+    tracked_tools: &BTreeSet<&str>,
+    spec: &InvariantSpec,
+    ir: &mut PetriNetIr,
+    non_local_lock_sites: &mut NonLocalLockSites,
+) {
+    if is_router_function(fn_name, sig, body, ir) {
+        lower_custom_router(fn_name, sig, body, ir);
+    }
+
+    let writes = extract_state_writes(body);
+    let calls_tools: Vec<String> = tracked_tools
+        .iter()
+        .filter(|tool| body.contains(&format!("{tool}(")))
+        .map(|s| s.to_string())
+        .collect();
+
+    apply_fn_writes_and_tools(fn_name, &writes, &calls_tools, ir);
+    check_internal_concurrency(rel_posix, fn_name, body, ir);
+    check_internal_loop(rel_posix, fn_name, body, ir);
+    apply_lock_usage(rel_posix, fn_name, body, &calls_tools, ir, non_local_lock_sites);
+    check_opaque_dispatch(rel_posix, fn_name, body, spec, ir);
+}
+
+fn apply_fn_writes_and_tools(
+    fn_name: &str,
+    writes: &[String],
+    calls_tools: &[String],
+    ir: &mut PetriNetIr,
+) {
+    for t in &mut ir.transitions {
+        if t.id != fn_name && t.label != fn_name {
+            continue;
+        }
+        for key in writes {
+            add_state_write(t, key, false);
+        }
+        if t.tool.is_none() && calls_tools.len() == 1 {
+            t.tool = Some(calls_tools[0].clone());
+        }
+    }
+}
+
+fn check_internal_concurrency(rel_posix: &str, fn_name: &str, body: &str, ir: &mut PetriNetIr) {
+    let has_go_loop = body.contains("for ") && body.contains("go func");
+    if contains_any(body, DYNAMIC_CONCURRENCY_MARKERS) || has_go_loop {
+        ir.push_taint("opaque_internal_concurrency");
+        ir.push_unverified(format!(
+            "{rel_posix}:{fn_name}: dynamic internal concurrency cannot be statically bounded"
+        ));
+        return;
+    }
+    if let Some(branches) = extract_static_gather_branches(body) {
+        lower_static_parallel_gather(fn_name, &branches, ir);
+    }
+}
+
+fn check_internal_loop(rel_posix: &str, fn_name: &str, body: &str, ir: &mut PetriNetIr) {
+    if is_unbounded_while_true(body) {
+        ir.static_violations.push((
+            format!("unbounded_internal_loop:{fn_name}"),
+            format!("{rel_posix}:{fn_name}: `while True` loop lacks a static iteration bound"),
+        ));
+    }
+}
+
+fn apply_lock_usage(
+    rel_posix: &str,
+    fn_name: &str,
+    body: &str,
+    calls_tools: &[String],
+    ir: &mut PetriNetIr,
+    non_local_lock_sites: &mut NonLocalLockSites,
+) {
+    let Some(lock_analysis) = analyze_lock_usage(body, calls_tools) else {
+        return;
+    };
+    match lock_analysis {
+        LockUsage::FunctionLocal { lock_var, tool } => {
+            ir.static_violations.push((
+                format!("function_local_lock:{fn_name}"),
+                format!(
+                    "{rel_posix}:{fn_name}: lock '{lock_var}' is instantiated inside function body guarding '{tool}' (every call gets a fresh lock)"
+                ),
+            ));
+        }
+        LockUsage::SharedMutexOnly { lock_var, tool } => {
+            attach_reusable_mutex(fn_name, &lock_var, &tool, ir);
+        }
+        LockUsage::SharedWithPerTurnGuard { lock_var, tool } => {
+            non_local_lock_sites
+                .entry(tool)
+                .or_default()
+                .push((lock_var, format!("{rel_posix}:{fn_name}"), true));
+        }
+    }
+}
+
+fn attach_reusable_mutex(fn_name: &str, lock_var: &str, tool: &str, ir: &mut PetriNetIr) {
+    // Model as a REUSABLE mutex (acquired on entry, released on exit):
+    // Z3 will still catch sequential double-commits on G4!
+    let mutex_place = format!("reusable_mutex_{}", sanitize_ident(lock_var));
+    ir.add_place(mutex_place.clone(), 1);
+    for t in &mut ir.transitions {
+        if t.id != fn_name && t.tool.as_deref() != Some(tool) {
+            continue;
+        }
+        if !t.inputs.iter().any(|(p, _)| p == &mutex_place) {
+            t.inputs.push((mutex_place.clone(), 1));
+            t.outputs.push((mutex_place.clone(), 1));
+        }
+    }
+}
+
+fn check_opaque_dispatch(
+    rel_posix: &str,
+    fn_name: &str,
+    body: &str,
+    spec: &InvariantSpec,
+    ir: &mut PetriNetIr,
+) {
+    if !contains_any(body, OPAQUE_DISPATCH_MARKERS) {
+        return;
+    }
+    let suffix = format!(":{fn_name}");
+    let covered_by_axiom = spec.axioms.iter().any(|a| {
+        a.kind == AxiomKind::OpaqueNodeContract && (a.target.ends_with(&suffix) || a.target == fn_name)
+    });
+    if !covered_by_axiom {
+        ir.push_taint("opaque_custom_node");
+        ir.push_unverified(format!(
+            "{rel_posix}:{fn_name}: opaque dynamic dispatch requires an out-of-band axiom"
+        ));
+    }
+}
+
+fn inject_shared_lock_permits(
+    non_local_lock_sites: NonLocalLockSites,
+    spec: &InvariantSpec,
+    ir: &mut PetriNetIr,
+) {
     // Inject assumed_permit ONLY when ALL competing sites for a tool share the SAME non-local lock
     // and each encloses a check-then-set per-turn guard.
     for (tool, sites) in non_local_lock_sites {
         let unique_locks: BTreeSet<&str> = sites.iter().map(|(l, _, _)| l.as_str()).collect();
         let all_guarded = sites.iter().all(|(_, _, g)| *g);
-        if unique_locks.len() == 1 && all_guarded {
-            let lock_name = unique_locks.into_iter().next().unwrap();
-            let note = format!(
-                "assumed_permit for '{tool}' via shared non-local lock '{lock_name}' + per-turn committed guard"
-            );
-            ir.inject_assumed_permit(&tool, note);
-            let test_backed = spec.axioms.iter().any(|a| {
-                (a.target.ends_with(&format!(":{tool}")) || a.target == tool)
-                    && a.verified_by_test.is_some()
-            });
-            if !test_backed {
-                ir.push_taint("untested_assumed_guard");
-            }
+        if unique_locks.len() != 1 || !all_guarded {
+            continue;
+        }
+        let lock_name = unique_locks.into_iter().next().unwrap();
+        let note = format!(
+            "assumed_permit for '{tool}' via shared non-local lock '{lock_name}' + per-turn committed guard"
+        );
+        ir.inject_assumed_permit(&tool, note);
+        if !is_tool_axiom_test_backed(spec, &tool) {
+            ir.push_taint("untested_assumed_guard");
         }
     }
+}
+
+fn is_tool_axiom_test_backed(spec: &InvariantSpec, tool: &str) -> bool {
+    let suffix = format!(":{tool}");
+    spec.axioms.iter().any(|a| {
+        (a.target.ends_with(&suffix) || a.target == tool) && a.verified_by_test.is_some()
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -219,24 +288,18 @@ fn analyze_lock_usage(body: &str, calls_tools: &[String]) -> Option<LockUsage> {
         .or_else(|| cap.get(2))
         .map(|m| m.as_str().to_string())?;
 
-    // Check whether the critical section encloses a check-then-set per-turn committed/idempotency guard
-    let has_check = body.contains("already_committed")
-        || body.contains("committed")
-        || body.contains("idempotency")
-        || body.contains("has_committed")
-        || body.contains("executed_turns");
-    let has_conditional_abort =
-        body.contains("if ") && (body.contains("return") || body.contains("raise"));
-    let has_set = body.contains("= True")
-        || body.contains("= true")
-        || body.contains(".add(")
-        || body.contains("committed[");
-
-    if has_check && has_conditional_abort && has_set {
+    if has_per_turn_guard(body) {
         Some(LockUsage::SharedWithPerTurnGuard { lock_var, tool })
     } else {
         Some(LockUsage::SharedMutexOnly { lock_var, tool })
     }
+}
+
+fn has_per_turn_guard(body: &str) -> bool {
+    contains_any(body, LOCK_CHECK_MARKERS)
+        && body.contains("if ")
+        && contains_any(body, LOCK_ABORT_MARKERS)
+        && contains_any(body, LOCK_SET_MARKERS)
 }
 
 fn is_router_function(fn_name: &str, sig: &str, body: &str, ir: &PetriNetIr) -> bool {
@@ -257,8 +320,15 @@ fn lower_custom_router(fn_name: &str, sig: &str, body: &str, ir: &mut PetriNetIr
         return;
     }
 
+    let routes = extract_router_routes(sig, body);
+    if routes.is_empty() {
+        return;
+    }
+    upsert_custom_router(fn_name, sig, body, routes, ir);
+}
+
+fn extract_router_routes(sig: &str, body: &str) -> BTreeSet<String> {
     let mut routes: BTreeSet<String> = BTreeSet::new();
-    // Extract from Literal["a", "b"]
     let lit_re = Regex::new(r#"Literal\[([^\]]+)\]"#).unwrap();
     let str_re = Regex::new(r#"['"]([A-Za-z0-9_.-]+)['"]"#).unwrap();
     if let Some(cap) = lit_re.captures(sig) {
@@ -266,33 +336,37 @@ fn lower_custom_router(fn_name: &str, sig: &str, body: &str, ir: &mut PetriNetIr
             routes.insert(s[1].to_string());
         }
     }
-    // Extract from `return "foo"` / `return 'bar'`
     let ret_str_re = Regex::new(r#"return\s+['"]([A-Za-z0-9_.-]+)['"]"#).unwrap();
     for cap in ret_str_re.captures_iter(body) {
         routes.insert(cap[1].to_string());
     }
+    routes
+}
 
-    if routes.is_empty() {
-        return;
-    }
-
+fn upsert_custom_router(
+    fn_name: &str,
+    sig: &str,
+    body: &str,
+    routes: BTreeSet<String>,
+    ir: &mut PetriNetIr,
+) {
     let is_open_str = sig.contains("-> str") && !sig.contains("Literal[");
-    let has_unknown_fallback = routes
+    let has_fallback_route = routes
         .iter()
-        .any(|r| r == "_unknown" || r == "fallback" || r == "default" || r == "escalate")
-        || body.contains("else:");
-
+        .any(|r| ROUTER_FALLBACK_NAMES.contains(&r.as_str()));
+    let effective_fallback = !is_open_str || has_fallback_route || body.contains("else:");
     let route_vec: Vec<String> = routes.into_iter().collect();
+
     if let Some(existing) = ir.routers.iter_mut().find(|r| r.name == fn_name) {
         existing.routes = route_vec;
-        existing.has_unknown_fallback = existing.has_unknown_fallback || (!is_open_str || has_unknown_fallback);
-    } else {
-        ir.routers.push(RouterNode {
-            name: fn_name.to_string(),
-            routes: route_vec,
-            has_unknown_fallback: !is_open_str || has_unknown_fallback,
-        });
+        existing.has_unknown_fallback = existing.has_unknown_fallback || effective_fallback;
+        return;
     }
+    ir.routers.push(RouterNode {
+        name: fn_name.to_string(),
+        routes: route_vec,
+        has_unknown_fallback: effective_fallback,
+    });
 }
 
 fn extract_state_writes(body: &str) -> Vec<String> {
@@ -316,7 +390,8 @@ fn extract_state_writes(body: &str) -> Vec<String> {
 }
 
 fn extract_static_gather_branches(body: &str) -> Option<Vec<String>> {
-    let gather_re = Regex::new(r"(?:asyncio\.gather|Promise\.all)\s*\(\s*\[?([^)\]]+)\]?\s*\)").unwrap();
+    let gather_re =
+        Regex::new(r"(?:asyncio\.gather|Promise\.all)\s*\(\s*\[?([^)\]]+)\]?\s*\)").unwrap();
     let cap = gather_re.captures(body)?;
     let call_re = Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
     let branches: Vec<String> = call_re
@@ -331,110 +406,88 @@ fn extract_static_gather_branches(body: &str) -> Option<Vec<String>> {
 }
 
 fn lower_static_parallel_gather(fn_name: &str, branches: &[String], ir: &mut PetriNetIr) {
-    let fan_out_place = format!("gather_in_{}", sanitize_ident(fn_name));
-    let join_place = format!("gather_out_{}", sanitize_ident(fn_name));
+    let sanitized_fn = sanitize_ident(fn_name);
+    let fan_out_place = format!("gather_in_{sanitized_fn}");
+    let join_place = format!("gather_out_{sanitized_fn}");
     ir.add_place(fan_out_place.clone(), 0);
     ir.add_place(join_place.clone(), 0);
 
     let mut branch_in_places = Vec::new();
     let mut branch_out_places = Vec::new();
     for b in branches {
-        let bp_in = format!("gather_{}_{}_in", sanitize_ident(fn_name), sanitize_ident(b));
-        let bp_out = format!("gather_{}_{}_out", sanitize_ident(fn_name), sanitize_ident(b));
+        let bp_in = format!("gather_{sanitized_fn}_{}_in", sanitize_ident(b));
+        let bp_out = format!("gather_{sanitized_fn}_{}_out", sanitize_ident(b));
         branch_in_places.push((bp_in.clone(), 1));
         branch_out_places.push((bp_out.clone(), 1));
-        ir.add_transition(Transition {
-            id: format!("{fn_name}::{b}"),
-            label: b.clone(),
-            inputs: vec![(bp_in, 1)],
-            outputs: vec![(bp_out, 1)],
-            inhibitors: vec![],
-            tool: Some(b.clone()),
-            loop_target: None,
-            state_writes: vec![],
-            is_unknown_route: false,
-            is_assumed_guard: false,
-            assumed_note: None,
-        });
+        let mut tr = simple_transition(
+            format!("{fn_name}::{b}"),
+            b.clone(),
+            vec![(bp_in, 1)],
+            vec![(bp_out, 1)],
+        );
+        tr.tool = Some(b.clone());
+        ir.add_transition(tr);
     }
 
-    ir.add_transition(Transition {
-        id: format!("{fn_name}::fan_out"),
-        label: format!("{fn_name}_fan_out"),
-        inputs: vec![(fan_out_place, 1)],
-        outputs: branch_in_places,
-        inhibitors: vec![],
-        tool: None,
-        loop_target: None,
-        state_writes: vec![],
-        is_unknown_route: false,
-        is_assumed_guard: false,
-        assumed_note: None,
-    });
-    ir.add_transition(Transition {
-        id: format!("{fn_name}::fan_in"),
-        label: format!("{fn_name}_fan_in"),
-        inputs: branch_out_places,
-        outputs: vec![(join_place, 1)],
-        inhibitors: vec![],
-        tool: None,
-        loop_target: None,
-        state_writes: vec![],
-        is_unknown_route: false,
-        is_assumed_guard: false,
-        assumed_note: None,
-    });
+    ir.add_transition(simple_transition(
+        format!("{fn_name}::fan_out"),
+        format!("{fn_name}_fan_out"),
+        vec![(fan_out_place, 1)],
+        branch_in_places,
+    ));
+    ir.add_transition(simple_transition(
+        format!("{fn_name}::fan_in"),
+        format!("{fn_name}_fan_in"),
+        branch_out_places,
+        vec![(join_place, 1)],
+    ));
 }
 
 fn is_unbounded_while_true(body: &str) -> bool {
-    let has_while_true = body.contains("while True:") || body.contains("while (true)");
-    if !has_while_true {
+    if !contains_any(body, WHILE_TRUE_MARKERS) {
         return false;
     }
-    let has_static_bound = body.contains("max_retries")
-        || body.contains("max_iterations")
-        || body.contains("attempts >=")
-        || body.contains("attempts >")
-        || body.contains("retries >=");
-    !has_static_bound
+    !contains_any(body, LOOP_BOUND_MARKERS)
 }
 
 /// Extracts `(fn_name, signature_line, body)` blocks from Python or JS/TS/Go/Java source files.
 fn extract_function_blocks(source: &str) -> Vec<(String, String, String)> {
-    let py_def = Regex::new(r"^(\s*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)$").unwrap();
+    let py_def =
+        Regex::new(r"^(\s*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)$").unwrap();
     let lines: Vec<&str> = source.lines().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        if let Some(cap) = py_def.captures(lines[i]) {
-            let indent = cap[1].len();
-            let name = cap[2].to_string();
-            let sig = lines[i].to_string();
-            let mut body = String::new();
+        let Some(cap) = py_def.captures(lines[i]) else {
             i += 1;
-            while i < lines.len() {
-                let l = lines[i];
-                if !l.trim().is_empty() {
-                    let cur_indent = l.len() - l.trim_start().len();
-                    if cur_indent <= indent {
-                        break;
-                    }
-                }
-                body.push_str(l);
-                body.push('\n');
-                i += 1;
-            }
-            out.push((name, sig, body));
             continue;
-        }
-        i += 1;
+        };
+        let indent = cap[1].len();
+        let (body, next_i) = collect_indented_body(&lines, i + 1, indent);
+        out.push((cap[2].to_string(), lines[i].to_string(), body));
+        i = next_i;
     }
     out
+}
+
+fn collect_indented_body(lines: &[&str], mut i: usize, indent: usize) -> (String, usize) {
+    let mut body = String::new();
+    while i < lines.len() {
+        let line = lines[i];
+        if !line.trim().is_empty() && line.len() - line.trim_start().len() <= indent {
+            break;
+        }
+        body.push_str(line);
+        body.push('\n');
+        i += 1;
+    }
+    (body, i)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::petri_ir::Transition;
     use crate::spec::{ControlFlowDefaults, ControlFlowSpec, SideEffectSpec};
     use crate::z3_solver::verify_petri_net;
 

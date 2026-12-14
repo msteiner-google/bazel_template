@@ -11,6 +11,11 @@ const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
+enum AttemptOutcome<T> {
+    Done(Result<T, QueryError>),
+    Retry(Duration),
+}
+
 /// Reusable HTTP GET JSON client with optional bearer token auth and retry on `429`/`5xx`/transport errors.
 #[derive(Debug, Clone)]
 pub struct HttpJsonClient {
@@ -71,101 +76,153 @@ impl HttpJsonClient {
         let bearer_token = self.resolve_bearer_token()?;
 
         for attempt in 0..=self.max_retries {
-            let mut request = self.client.get(url);
-            if let Some(ref token) = bearer_token {
-                request = request.bearer_auth(token);
+            let request = self.build_get_request(url, bearer_token.as_deref(), headers);
+            match self.execute_attempt(url, request, attempt).await {
+                AttemptOutcome::Done(result) => return result,
+                AttemptOutcome::Retry(delay) => tokio::time::sleep(delay).await,
             }
-            for (name, value) in headers {
-                request = request.header(*name, *value);
-            }
-
-            let response = match request.send().await {
-                Ok(resp) => resp,
-                Err(err) => {
-                    if attempt < self.max_retries {
-                        let delay = self.backoff_delay(attempt, None);
-                        tracing::warn!(
-                            url = %url,
-                            attempt = attempt + 1,
-                            max_attempts = self.max_retries + 1,
-                            delay_ms = delay.as_millis() as u64,
-                            error = %err,
-                            "HTTP transport error; retrying"
-                        );
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                    return Err(QueryError::Http(format!(
-                        "GET {url} failed after {} attempts: {err}",
-                        attempt + 1
-                    )));
-                }
-            };
-
-            let status = response.status();
-            let retry_after = parse_retry_after(&response);
-
-            if status.is_success() {
-                let bytes = match response.bytes().await {
-                    Ok(b) => b,
-                    Err(err) => {
-                        if attempt < self.max_retries {
-                            let delay = self.backoff_delay(attempt, None);
-                            tracing::warn!(
-                                url = %url,
-                                attempt = attempt + 1,
-                                delay_ms = delay.as_millis() as u64,
-                                error = %err,
-                                "HTTP response body read failed; retrying"
-                            );
-                            tokio::time::sleep(delay).await;
-                            continue;
-                        }
-                        return Err(QueryError::Http(format!(
-                            "GET {url} body read failed after {} attempts: {err}",
-                            attempt + 1
-                        )));
-                    }
-                };
-                return serde_json::from_slice::<T>(&bytes).map_err(|e| {
-                    QueryError::Decode(format!("failed to decode JSON from {url}: {e}"))
-                });
-            }
-
-            let body = response.text().await.unwrap_or_default();
-
-            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-                if attempt < self.max_retries {
-                    let delay = self.backoff_delay(attempt, retry_after);
-                    tracing::warn!(
-                        url = %url,
-                        status = %status,
-                        attempt = attempt + 1,
-                        max_attempts = self.max_retries + 1,
-                        delay_ms = delay.as_millis() as u64,
-                        "retryable HTTP status; backing off"
-                    );
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-                return Err(QueryError::Upstream(format!(
-                    "GET {url} returned HTTP {status} after {} attempts: {body}",
-                    attempt + 1
-                )));
-            }
-
-            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                return Err(QueryError::Auth(format!(
-                    "GET {url} returned HTTP {status}: {body}"
-                )));
-            }
-
-            return Err(QueryError::Upstream(format!(
-                "GET {url} returned HTTP {status}: {body}"
-            )));
         }
 
         unreachable!("retry loop always returns on final attempt")
+    }
+
+    fn build_get_request(
+        &self,
+        url: &str,
+        bearer_token: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> reqwest::RequestBuilder {
+        let mut request = self.client.get(url);
+        if let Some(token) = bearer_token {
+            request = request.bearer_auth(token);
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request
+    }
+
+    async fn execute_attempt<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        request: reqwest::RequestBuilder,
+        attempt: u32,
+    ) -> AttemptOutcome<T> {
+        let response = match request.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                return self.handle_retryable_http_error(
+                    url,
+                    attempt,
+                    err,
+                    "",
+                    "HTTP transport error; retrying",
+                );
+            }
+        };
+        if response.status().is_success() {
+            return self.handle_success_response(url, attempt, response).await;
+        }
+        self.handle_error_response(url, attempt, response).await
+    }
+
+    async fn handle_success_response<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        attempt: u32,
+        response: reqwest::Response,
+    ) -> AttemptOutcome<T> {
+        let bytes = match response.bytes().await {
+            Ok(b) => b,
+            Err(err) => {
+                return self.handle_retryable_http_error(
+                    url,
+                    attempt,
+                    err,
+                    " body read",
+                    "HTTP response body read failed; retrying",
+                );
+            }
+        };
+        let decoded = serde_json::from_slice::<T>(&bytes)
+            .map_err(|e| QueryError::Decode(format!("failed to decode JSON from {url}: {e}")));
+        AttemptOutcome::Done(decoded)
+    }
+
+    async fn handle_error_response<T>(
+        &self,
+        url: &str,
+        attempt: u32,
+        response: reqwest::Response,
+    ) -> AttemptOutcome<T> {
+        let status = response.status();
+        let retry_after = parse_retry_after(&response);
+        let body = response.text().await.unwrap_or_default();
+
+        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return self.handle_retryable_status(url, status, attempt, retry_after, &body);
+        }
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return AttemptOutcome::Done(Err(QueryError::Auth(format!(
+                "GET {url} returned HTTP {status}: {body}"
+            ))));
+        }
+        AttemptOutcome::Done(Err(QueryError::Upstream(format!(
+            "GET {url} returned HTTP {status}: {body}"
+        ))))
+    }
+
+    fn handle_retryable_http_error<T>(
+        &self,
+        url: &str,
+        attempt: u32,
+        err: reqwest::Error,
+        err_context: &str,
+        log_msg: &str,
+    ) -> AttemptOutcome<T> {
+        if attempt < self.max_retries {
+            let delay = self.backoff_delay(attempt, None);
+            tracing::warn!(
+                url = %url,
+                attempt = attempt + 1,
+                max_attempts = self.max_retries + 1,
+                delay_ms = delay.as_millis() as u64,
+                error = %err,
+                "{}",
+                log_msg
+            );
+            return AttemptOutcome::Retry(delay);
+        }
+        AttemptOutcome::Done(Err(QueryError::Http(format!(
+            "GET {url}{err_context} failed after {} attempts: {err}",
+            attempt + 1
+        ))))
+    }
+
+    fn handle_retryable_status<T>(
+        &self,
+        url: &str,
+        status: StatusCode,
+        attempt: u32,
+        retry_after: Option<Duration>,
+        body: &str,
+    ) -> AttemptOutcome<T> {
+        if attempt < self.max_retries {
+            let delay = self.backoff_delay(attempt, retry_after);
+            tracing::warn!(
+                url = %url,
+                status = %status,
+                attempt = attempt + 1,
+                max_attempts = self.max_retries + 1,
+                delay_ms = delay.as_millis() as u64,
+                "retryable HTTP status; backing off"
+            );
+            return AttemptOutcome::Retry(delay);
+        }
+        AttemptOutcome::Done(Err(QueryError::Upstream(format!(
+            "GET {url} returned HTTP {status} after {} attempts: {body}",
+            attempt + 1
+        ))))
     }
 
     fn resolve_bearer_token(&self) -> Result<Option<String>, QueryError> {

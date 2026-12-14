@@ -1,7 +1,10 @@
+use super::{collect_repo_files, simple_transition};
 use crate::petri_ir::{PetriNetIr, Place, StateWrite, Transition};
 use serde::Deserialize;
 use std::path::Path;
-use walkdir::WalkDir;
+
+const YAML_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", ".codehealth"];
+const YAML_EXTENSIONS: &[&str] = &["yaml", "yml", "json"];
 
 #[derive(Debug, Deserialize)]
 struct BlueprintYaml {
@@ -67,42 +70,15 @@ impl ArcDef {
 
 /// Scans `repo_root` for `adk-libpetri` YAML/JSON blueprints (`places:` + `transitions:`).
 pub fn extract_adk_yaml_repo(repo_root: &Path) -> Option<PetriNetIr> {
-    let mut candidates = Vec::new();
-    for entry in WalkDir::new(repo_root)
+    let candidates = collect_repo_files(repo_root, YAML_SKIP_DIRS, YAML_EXTENSIONS, false);
+    candidates
         .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(name.as_ref(), ".git" | "node_modules" | "target" | ".venv" | ".codehealth")
-        })
-        .flatten()
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(repo_root) else {
-            continue;
-        };
-        let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        if rel_posix.contains("mutants/") {
-            continue;
-        }
-        if matches!(
-            entry.path().extension().and_then(|e| e.to_str()),
-            Some("yaml" | "yml" | "json")
-        ) {
-            candidates.push((rel_posix, entry.path().to_path_buf()));
-        }
-    }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        .find_map(|(rel, path)| parse_blueprint_file(&rel, &path))
+}
 
-    for (rel, path) in candidates {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            if let Some(ir) = parse_blueprint_str(&rel, &content) {
-                return Some(ir);
-            }
-        }
-    }
-    None
+fn parse_blueprint_file(rel: &str, path: &Path) -> Option<PetriNetIr> {
+    let content = std::fs::read_to_string(path).ok()?;
+    parse_blueprint_str(rel, &content)
 }
 
 pub fn parse_blueprint_str(source_name: &str, content: &str) -> Option<PetriNetIr> {
@@ -113,14 +89,12 @@ pub fn parse_blueprint_str(source_name: &str, content: &str) -> Option<PetriNetI
     if bp.places.is_empty() || bp.transitions.is_empty() {
         return None;
     }
-    let mut ir = PetriNetIr::new(
-        if bp.name.is_empty() {
-            source_name.to_string()
-        } else {
-            bp.name
-        },
-        bp.framework,
-    );
+    let name = if bp.name.is_empty() {
+        source_name.to_string()
+    } else {
+        bp.name
+    };
+    let mut ir = PetriNetIr::new(name, bp.framework);
     ir.executable_runtime = true;
     ir.framework_version = "adk-libpetri".to_string();
     for p in bp.places {
@@ -132,19 +106,23 @@ pub fn parse_blueprint_str(source_name: &str, content: &str) -> Option<PetriNetI
         });
     }
     for t in bp.transitions {
-        ir.add_transition(Transition {
-            label: if t.label.is_empty() { t.id.clone() } else { t.label },
-            id: t.id,
-            inputs: t.inputs.into_iter().map(ArcDef::into_pair).collect(),
-            outputs: t.outputs.into_iter().map(ArcDef::into_pair).collect(),
-            inhibitors: t.inhibitors,
-            tool: t.tool,
-            loop_target: t.loop_target,
-            state_writes: t.state_writes,
-            is_unknown_route: false,
-            is_assumed_guard: false,
-            assumed_note: None,
-        });
+        ir.add_transition(blueprint_transition_to_ir(t));
     }
     Some(ir)
+}
+
+fn blueprint_transition_to_ir(t: BlueprintTransition) -> Transition {
+    let label = if t.label.is_empty() {
+        t.id.clone()
+    } else {
+        t.label
+    };
+    let inputs = t.inputs.into_iter().map(ArcDef::into_pair).collect();
+    let outputs = t.outputs.into_iter().map(ArcDef::into_pair).collect();
+    let mut tr = simple_transition(t.id, label, inputs, outputs);
+    tr.inhibitors = t.inhibitors;
+    tr.tool = t.tool;
+    tr.loop_target = t.loop_target;
+    tr.state_writes = t.state_writes;
+    tr
 }

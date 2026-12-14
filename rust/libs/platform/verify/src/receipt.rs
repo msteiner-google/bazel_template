@@ -89,6 +89,16 @@ impl VerificationReceipt {
 
     pub fn render_markdown(&self) -> String {
         let mut out = String::new();
+        self.write_md_header(&mut out);
+        self.write_md_proven(&mut out);
+        self.write_md_violated(&mut out);
+        self.write_md_boundaries(&mut out);
+        write_md_string_section(&mut out, "Explicit Assumptions", &self.assumed);
+        write_md_string_section(&mut out, "Unverified Items", &self.unverified);
+        out
+    }
+
+    fn write_md_header(&self, out: &mut String) {
         let _ = writeln!(out, "## Agent Control-Flow Verification & TCB Audit\n");
         let _ = writeln!(out, "- **Policy:** `{}`", self.policy_name);
         let _ = writeln!(
@@ -106,56 +116,64 @@ impl VerificationReceipt {
         if !self.taint_flags.is_empty() {
             let _ = writeln!(out, "- **Taint Flags:** `{}`", self.taint_flags.join("`, `"));
         }
+    }
 
-        if !self.proven.is_empty() {
-            let _ = writeln!(out, "\n### Proven Claims ({})", self.proven.len());
-            for p in &self.proven {
-                let _ = writeln!(
-                    out,
-                    "- `{}` — `{}` via `{}` ({})",
-                    p.claim, p.method, p.solver, p.scope
-                );
-            }
+    fn write_md_proven(&self, out: &mut String) {
+        if self.proven.is_empty() {
+            return;
         }
-        if !self.violated.is_empty() {
-            let _ = writeln!(out, "\n### Violated Claims ({})", self.violated.len());
-            for v in &self.violated {
-                let _ = writeln!(out, "- **`{}`**: {}", v.claim, v.reason);
-                if !v.counterexample_trace.is_empty() {
-                    let _ = writeln!(
-                        out,
-                        "  - Counterexample trace: `{}`",
-                        v.counterexample_trace.join(" -> ")
-                    );
-                }
-            }
-        }
-        if !self.boundary_violations.is_empty() {
+        let _ = writeln!(out, "\n### Proven Claims ({})", self.proven.len());
+        for p in &self.proven {
             let _ = writeln!(
                 out,
-                "\n### TCB Boundary Violations ({})",
-                self.boundary_violations.len()
+                "- `{}` — `{}` via `{}` ({})",
+                p.claim, p.method, p.solver, p.scope
             );
-            for b in &self.boundary_violations {
+        }
+    }
+
+    fn write_md_violated(&self, out: &mut String) {
+        if self.violated.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "\n### Violated Claims ({})", self.violated.len());
+        for v in &self.violated {
+            let _ = writeln!(out, "- **`{}`**: {}", v.claim, v.reason);
+            if !v.counterexample_trace.is_empty() {
                 let _ = writeln!(
                     out,
-                    "- `{}:{}` imports/calls forbidden target `{}`",
-                    b.source_file, b.line, b.imported_target
+                    "  - Counterexample trace: `{}`",
+                    v.counterexample_trace.join(" -> ")
                 );
             }
         }
-        if !self.assumed.is_empty() {
-            let _ = writeln!(out, "\n### Explicit Assumptions ({})", self.assumed.len());
-            for a in &self.assumed {
-                let _ = writeln!(out, "- {a}");
-            }
+    }
+
+    fn write_md_boundaries(&self, out: &mut String) {
+        if self.boundary_violations.is_empty() {
+            return;
         }
-        if !self.unverified.is_empty() {
-            let _ = writeln!(out, "\n### Unverified Items ({})", self.unverified.len());
-            for u in &self.unverified {
-                let _ = writeln!(out, "- {u}");
-            }
+        let _ = writeln!(
+            out,
+            "\n### TCB Boundary Violations ({})",
+            self.boundary_violations.len()
+        );
+        for b in &self.boundary_violations {
+            let _ = writeln!(
+                out,
+                "- `{}:{}` imports/calls forbidden target `{}`",
+                b.source_file, b.line, b.imported_target
+            );
         }
-        out
+    }
+}
+
+fn write_md_string_section(out: &mut String, heading: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n### {heading} ({})", items.len());
+    for item in items {
+        let _ = writeln!(out, "- {item}");
     }
 }

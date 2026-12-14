@@ -10,6 +10,53 @@ import type * as echarts from 'echarts';
 import { EChartComponent } from '../components/echart.component';
 import { CodeHealthApiService } from '../services/codehealth-api.service';
 
+function formatTrendPointValue(count: number, total: number, isPct: boolean): number {
+  if (!isPct) {
+    return count;
+  }
+  return total > 0 ? Math.round((count / total) * 1000) / 10 : 0;
+}
+
+function buildWeeklyTierSeries(
+  points: WeeklyPortfolioPoint[],
+  isPct: boolean,
+): echarts.SeriesOption[] {
+  const tiers: Array<{
+    name: string;
+    color: string;
+    pick: (p: WeeklyPortfolioPoint) => number;
+  }> = [
+    { name: 'Healthy', color: '#059669', pick: (p) => p.healthy_repos },
+    { name: 'Watch', color: '#d97706', pick: (p) => p.watch_repos },
+    { name: 'At Risk', color: '#dc2626', pick: (p) => p.at_risk_repos },
+  ];
+  return tiers.map((tier) => ({
+    name: tier.name,
+    type: 'bar',
+    stack: 'tiers',
+    itemStyle: { color: tier.color },
+    data: points.map((p) => formatTrendPointValue(tier.pick(p), p.total_repos, isPct)),
+  }));
+}
+
+function buildWeeklyTrendOptions(
+  points: WeeklyPortfolioPoint[],
+  isPct: boolean,
+): echarts.EChartsOption {
+  return {
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+    legend: { bottom: 0 },
+    grid: { left: 52, right: 20, top: 20, bottom: 48 },
+    xAxis: { type: 'category', data: points.map((p) => p.week_start) },
+    yAxis: {
+      type: 'value',
+      name: isPct ? '% of Repos' : 'Repos',
+      max: isPct ? 100 : undefined,
+    },
+    series: buildWeeklyTierSeries(points, isPct),
+  };
+}
+
 @Component({
   selector: 'ch-portfolio-view',
   standalone: true,
@@ -178,66 +225,12 @@ export class PortfolioViewComponent implements OnInit {
     return (data.handoff_ready_repos / data.total_repos) * 100;
   });
 
-  protected readonly weeklyTrendOptions = computed<echarts.EChartsOption>(() => {
-    const points: WeeklyPortfolioPoint[] = this.portfolio()?.weekly_trends ?? [];
-    const isPct = this.trendMode() === 'pct';
-    const weeks = points.map((p) => p.week_start);
-
-    const toValue = (count: number, total: number): number => {
-      if (!isPct) {
-        return count;
-      }
-      return total > 0 ? Math.round((count / total) * 1000) / 10 : 0;
-    };
-
-    return {
-      tooltip: {
-        trigger: 'axis',
-        axisPointer: { type: 'shadow' },
-      },
-      legend: {
-        bottom: 0,
-      },
-      grid: {
-        left: 52,
-        right: 20,
-        top: 20,
-        bottom: 48,
-      },
-      xAxis: {
-        type: 'category',
-        data: weeks,
-      },
-      yAxis: {
-        type: 'value',
-        name: isPct ? '% of Repos' : 'Repos',
-        max: isPct ? 100 : undefined,
-      },
-      series: [
-        {
-          name: 'Healthy',
-          type: 'bar',
-          stack: 'tiers',
-          itemStyle: { color: '#059669' },
-          data: points.map((p) => toValue(p.healthy_repos, p.total_repos)),
-        },
-        {
-          name: 'Watch',
-          type: 'bar',
-          stack: 'tiers',
-          itemStyle: { color: '#d97706' },
-          data: points.map((p) => toValue(p.watch_repos, p.total_repos)),
-        },
-        {
-          name: 'At Risk',
-          type: 'bar',
-          stack: 'tiers',
-          itemStyle: { color: '#dc2626' },
-          data: points.map((p) => toValue(p.at_risk_repos, p.total_repos)),
-        },
-      ],
-    };
-  });
+  protected readonly weeklyTrendOptions = computed<echarts.EChartsOption>(() =>
+    buildWeeklyTrendOptions(
+      this.portfolio()?.weekly_trends ?? [],
+      this.trendMode() === 'pct',
+    ),
+  );
 
   ngOnInit(): void {
     void this.load(false);

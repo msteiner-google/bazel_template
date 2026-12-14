@@ -17,17 +17,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-fn build_app_and_workers(
-    cfg: &IngestorConfig,
-    sink: Arc<dyn RecordSink>,
-) -> Result<(Router, Vec<Box<dyn IngestWorker>>)> {
-    let handler: Arc<dyn EnvelopeHandler> = Arc::new(CodeHealthEnvelopeHandler::new(
-        sink.clone(),
-        cfg.max_payload_bytes,
-    ));
-
-    let sink_kind = sink.kind();
-    let mut router = Router::new().route(
+fn healthz_router(sink_kind: &'static str) -> Router {
+    Router::new().route(
         "/healthz",
         get(move || async move {
             Json(json!({
@@ -36,65 +27,89 @@ fn build_app_and_workers(
                 "sink": sink_kind
             }))
         }),
-    );
+    )
+}
 
+fn source_http_router(
+    source: &IngestSourceConfig,
+    handler: &Arc<dyn EnvelopeHandler>,
+) -> Option<Router> {
+    match source {
+        IngestSourceConfig::PubsubPush { path, max_bytes } => {
+            Some(pubsub_push_router(path, *max_bytes, handler.clone()))
+        }
+        IngestSourceConfig::HttpIngest {
+            path,
+            bearer_token_env,
+            max_bytes,
+        } => Some(http_ingest_router(
+            path,
+            bearer_token_env.clone(),
+            *max_bytes,
+            handler.clone(),
+        )),
+        _ => None,
+    }
+}
+
+fn source_worker(source: &IngestSourceConfig) -> Result<Option<Box<dyn IngestWorker>>> {
+    match source {
+        IngestSourceConfig::FileWatch {
+            path,
+            poll_interval_ms,
+            max_bytes,
+        } => Ok(Some(Box::new(FileWatchWorker::new(
+            PathBuf::from(path),
+            *poll_interval_ms,
+            *max_bytes,
+        )))),
+        IngestSourceConfig::Kafka {
+            brokers,
+            topic,
+            group_id,
+            dlq_topic,
+        } => {
+            let cfg = platform_ingest::extensions::KafkaWorkerConfig {
+                brokers: brokers.clone(),
+                topic: topic.clone(),
+                group_id: group_id.clone(),
+                dlq_topic: dlq_topic.clone(),
+            };
+            Ok(Some(platform_ingest::extensions::build_kafka_worker(&cfg)?))
+        }
+        IngestSourceConfig::PubsubPull {
+            subscription,
+            poll_interval_ms,
+        } => {
+            let cfg = platform_ingest::extensions::PubsubPullWorkerConfig {
+                subscription: subscription.clone(),
+                poll_interval_ms: *poll_interval_ms,
+            };
+            Ok(Some(platform_ingest::extensions::build_pubsub_pull_worker(
+                &cfg,
+            )?))
+        }
+        IngestSourceConfig::PubsubPush { .. } | IngestSourceConfig::HttpIngest { .. } => Ok(None),
+    }
+}
+
+fn build_app_and_workers(
+    cfg: &IngestorConfig,
+    sink: Arc<dyn RecordSink>,
+) -> Result<(Router, Vec<Box<dyn IngestWorker>>)> {
+    let handler: Arc<dyn EnvelopeHandler> = Arc::new(CodeHealthEnvelopeHandler::new(
+        sink.clone(),
+        cfg.max_payload_bytes,
+    ));
+    let mut router = healthz_router(sink.kind());
     let mut workers: Vec<Box<dyn IngestWorker>> = Vec::new();
+
     for source in &cfg.sources {
-        match source {
-            IngestSourceConfig::PubsubPush { path, max_bytes } => {
-                router = router.merge(pubsub_push_router(path, *max_bytes, handler.clone()));
-            }
-            IngestSourceConfig::HttpIngest {
-                path,
-                bearer_token_env,
-                max_bytes,
-            } => {
-                router = router.merge(http_ingest_router(
-                    path,
-                    bearer_token_env.clone(),
-                    *max_bytes,
-                    handler.clone(),
-                ));
-            }
-            IngestSourceConfig::FileWatch {
-                path,
-                poll_interval_ms,
-                max_bytes,
-            } => {
-                workers.push(Box::new(FileWatchWorker::new(
-                    PathBuf::from(path),
-                    *poll_interval_ms,
-                    *max_bytes,
-                )));
-            }
-            IngestSourceConfig::Kafka {
-                brokers,
-                topic,
-                group_id,
-                dlq_topic,
-            } => {
-                let w = platform_ingest::extensions::build_kafka_worker(
-                    &platform_ingest::extensions::KafkaWorkerConfig {
-                        brokers: brokers.clone(),
-                        topic: topic.clone(),
-                        group_id: group_id.clone(),
-                        dlq_topic: dlq_topic.clone(),
-                    },
-                )?;
-                workers.push(w);
-            }
-            IngestSourceConfig::PubsubPull {
-                subscription,
-                poll_interval_ms,
-            } => {
-                let w = platform_ingest::extensions::build_pubsub_pull_worker(
-                    &platform_ingest::extensions::PubsubPullWorkerConfig {
-                        subscription: subscription.clone(),
-                        poll_interval_ms: *poll_interval_ms,
-                    },
-                )?;
-                workers.push(w);
-            }
+        if let Some(sub_router) = source_http_router(source, &handler) {
+            router = router.merge(sub_router);
+        }
+        if let Some(worker) = source_worker(source)? {
+            workers.push(worker);
         }
     }
 

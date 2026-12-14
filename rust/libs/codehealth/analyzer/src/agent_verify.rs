@@ -44,21 +44,104 @@ fn resolve_relative(repo_root: &Path, p: &Path) -> PathBuf {
     }
 }
 
+const STATUS_PAIRS: &[(VerificationStatus, receipt_pb::VerificationStatus)] = &[
+    (
+        VerificationStatus::VerificationStatusUnspecified,
+        receipt_pb::VerificationStatus::Unspecified,
+    ),
+    (
+        VerificationStatus::Proven,
+        receipt_pb::VerificationStatus::Proven,
+    ),
+    (
+        VerificationStatus::ProvenWithAssumptions,
+        receipt_pb::VerificationStatus::ProvenWithAssumptions,
+    ),
+    (
+        VerificationStatus::Violated,
+        receipt_pb::VerificationStatus::Violated,
+    ),
+    (
+        VerificationStatus::Tainted,
+        receipt_pb::VerificationStatus::Tainted,
+    ),
+    (
+        VerificationStatus::Skipped,
+        receipt_pb::VerificationStatus::Skipped,
+    ),
+];
+
+fn status_to_proto(status: VerificationStatus) -> i32 {
+    STATUS_PAIRS
+        .iter()
+        .find(|&&(domain, _)| domain == status)
+        .map_or(receipt_pb::VerificationStatus::Unspecified, |&(_, pb)| pb) as i32
+}
+
+fn status_from_proto(raw: i32) -> VerificationStatus {
+    let pb = receipt_pb::VerificationStatus::try_from(raw)
+        .unwrap_or(receipt_pb::VerificationStatus::Unspecified);
+    STATUS_PAIRS
+        .iter()
+        .find(|&&(_, candidate)| candidate == pb)
+        .map_or(
+            VerificationStatus::VerificationStatusUnspecified,
+            |&(domain, _)| domain,
+        )
+}
+
+fn proven_to_proto(src: &ProvenClaim) -> receipt_pb::ProvenClaim {
+    receipt_pb::ProvenClaim {
+        claim: src.claim.clone(),
+        solver: src.solver.clone(),
+        method: src.method.clone(),
+        scope: src.scope.clone(),
+    }
+}
+
+fn proven_from_proto(pb: &receipt_pb::ProvenClaim) -> ProvenClaim {
+    ProvenClaim {
+        claim: pb.claim.clone(),
+        solver: pb.solver.clone(),
+        method: pb.method.clone(),
+        scope: pb.scope.clone(),
+    }
+}
+
+fn violated_to_proto(src: &ViolatedClaim) -> receipt_pb::ViolatedClaim {
+    receipt_pb::ViolatedClaim {
+        claim: src.claim.clone(),
+        reason: src.reason.clone(),
+        counterexample_trace: src.counterexample_trace.clone(),
+    }
+}
+
+fn violated_from_proto(pb: &receipt_pb::ViolatedClaim) -> ViolatedClaim {
+    ViolatedClaim {
+        claim: pb.claim.clone(),
+        reason: pb.reason.clone(),
+        counterexample_trace: pb.counterexample_trace.clone(),
+    }
+}
+
+fn boundary_to_proto(src: &BoundaryViolation) -> receipt_pb::BoundaryViolation {
+    receipt_pb::BoundaryViolation {
+        source_file: src.source_file.clone(),
+        imported_target: src.imported_target.clone(),
+        line: src.line,
+    }
+}
+
+fn boundary_from_proto(pb: &receipt_pb::BoundaryViolation) -> BoundaryViolation {
+    BoundaryViolation {
+        source_file: pb.source_file.clone(),
+        imported_target: pb.imported_target.clone(),
+        line: pb.line,
+    }
+}
+
 /// Converts a `platform_verify::receipt::VerificationReceipt` to the canonical Proto3 `receipt_pb::VerificationReceipt`.
 pub fn to_proto_receipt(r: &VerificationReceipt) -> receipt_pb::VerificationReceipt {
-    let status = match r.status {
-        VerificationStatus::VerificationStatusUnspecified => {
-            receipt_pb::VerificationStatus::Unspecified
-        }
-        VerificationStatus::Proven => receipt_pb::VerificationStatus::Proven,
-        VerificationStatus::ProvenWithAssumptions => {
-            receipt_pb::VerificationStatus::ProvenWithAssumptions
-        }
-        VerificationStatus::Violated => receipt_pb::VerificationStatus::Violated,
-        VerificationStatus::Tainted => receipt_pb::VerificationStatus::Tainted,
-        VerificationStatus::Skipped => receipt_pb::VerificationStatus::Skipped,
-    };
-
     receipt_pb::VerificationReceipt {
         schema_version: r.schema_version.clone(),
         policy_name: r.policy_name.clone(),
@@ -66,38 +149,17 @@ pub fn to_proto_receipt(r: &VerificationReceipt) -> receipt_pb::VerificationRece
         framework: r.framework.clone(),
         framework_version: r.framework_version.clone(),
         verifier_version: r.verifier_version.clone(),
-        status: status as i32,
+        status: status_to_proto(r.status),
         tainted: r.tainted,
-        proven: r
-            .proven
-            .iter()
-            .map(|p| receipt_pb::ProvenClaim {
-                claim: p.claim.clone(),
-                solver: p.solver.clone(),
-                method: p.method.clone(),
-                scope: p.scope.clone(),
-            })
-            .collect(),
-        violated: r
-            .violated
-            .iter()
-            .map(|v| receipt_pb::ViolatedClaim {
-                claim: v.claim.clone(),
-                reason: v.reason.clone(),
-                counterexample_trace: v.counterexample_trace.clone(),
-            })
-            .collect(),
+        proven: r.proven.iter().map(proven_to_proto).collect(),
+        violated: r.violated.iter().map(violated_to_proto).collect(),
         assumed: r.assumed.clone(),
         unverified: r.unverified.clone(),
         taint_flags: r.taint_flags.clone(),
         boundary_violations: r
             .boundary_violations
             .iter()
-            .map(|b| receipt_pb::BoundaryViolation {
-                source_file: b.source_file.clone(),
-                imported_target: b.imported_target.clone(),
-                line: b.line,
-            })
+            .map(boundary_to_proto)
             .collect(),
         guard_mutation_score_pct: r.guard_mutation_score_pct,
         trace_conformance_passed: r.trace_conformance_passed,
@@ -106,21 +168,6 @@ pub fn to_proto_receipt(r: &VerificationReceipt) -> receipt_pb::VerificationRece
 
 /// Converts a Proto3 `receipt_pb::VerificationReceipt` back into `platform_verify::receipt::VerificationReceipt`.
 pub fn from_proto_receipt(p: &receipt_pb::VerificationReceipt) -> VerificationReceipt {
-    let status = match receipt_pb::VerificationStatus::try_from(p.status)
-        .unwrap_or(receipt_pb::VerificationStatus::Unspecified)
-    {
-        receipt_pb::VerificationStatus::Unspecified => {
-            VerificationStatus::VerificationStatusUnspecified
-        }
-        receipt_pb::VerificationStatus::Proven => VerificationStatus::Proven,
-        receipt_pb::VerificationStatus::ProvenWithAssumptions => {
-            VerificationStatus::ProvenWithAssumptions
-        }
-        receipt_pb::VerificationStatus::Violated => VerificationStatus::Violated,
-        receipt_pb::VerificationStatus::Tainted => VerificationStatus::Tainted,
-        receipt_pb::VerificationStatus::Skipped => VerificationStatus::Skipped,
-    };
-
     VerificationReceipt {
         schema_version: p.schema_version.clone(),
         policy_name: p.policy_name.clone(),
@@ -128,38 +175,17 @@ pub fn from_proto_receipt(p: &receipt_pb::VerificationReceipt) -> VerificationRe
         framework: p.framework.clone(),
         framework_version: p.framework_version.clone(),
         verifier_version: p.verifier_version.clone(),
-        status,
+        status: status_from_proto(p.status),
         tainted: p.tainted,
-        proven: p
-            .proven
-            .iter()
-            .map(|c| ProvenClaim {
-                claim: c.claim.clone(),
-                solver: c.solver.clone(),
-                method: c.method.clone(),
-                scope: c.scope.clone(),
-            })
-            .collect(),
-        violated: p
-            .violated
-            .iter()
-            .map(|v| ViolatedClaim {
-                claim: v.claim.clone(),
-                reason: v.reason.clone(),
-                counterexample_trace: v.counterexample_trace.clone(),
-            })
-            .collect(),
+        proven: p.proven.iter().map(proven_from_proto).collect(),
+        violated: p.violated.iter().map(violated_from_proto).collect(),
         assumed: p.assumed.clone(),
         unverified: p.unverified.clone(),
         taint_flags: p.taint_flags.clone(),
         boundary_violations: p
             .boundary_violations
             .iter()
-            .map(|b| BoundaryViolation {
-                source_file: b.source_file.clone(),
-                imported_target: b.imported_target.clone(),
-                line: b.line,
-            })
+            .map(boundary_from_proto)
             .collect(),
         guard_mutation_score_pct: p.guard_mutation_score_pct,
         trace_conformance_passed: p.trace_conformance_passed,
@@ -179,6 +205,38 @@ pub fn verify_proto_roundtrip(r: &VerificationReceipt) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn load_invariant_spec(spec_path: &Path) -> Result<(Vec<u8>, InvariantSpec)> {
+    let spec_bytes = std::fs::read(spec_path)
+        .with_context(|| format!("failed to read invariant spec {}", spec_path.display()))?;
+    let spec_str = String::from_utf8(spec_bytes.clone())
+        .with_context(|| format!("invariant spec {} is not valid UTF-8", spec_path.display()))?;
+    let spec = InvariantSpec::from_yaml_str(&spec_str)
+        .with_context(|| format!("failed to parse invariant spec {}", spec_path.display()))?;
+    Ok((spec_bytes, spec))
+}
+
+fn write_receipt_files(
+    repo_root: &Path,
+    receipt: &VerificationReceipt,
+    emit_receipt_path: Option<&Path>,
+) -> Result<()> {
+    let default_receipt_path = repo_root
+        .join(".codehealth")
+        .join("agent-verification-receipt.json");
+    receipt
+        .write_json(&default_receipt_path)
+        .with_context(|| format!("failed to write {}", default_receipt_path.display()))?;
+
+    if let Some(extra_path) = emit_receipt_path {
+        if extra_path != default_receipt_path {
+            receipt
+                .write_json(extra_path)
+                .with_context(|| format!("failed to write {}", extra_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Stage 4a: Executes unscoped TCB boundary scan + Z3 Petri verification with composite SHA-256 caching,
 /// validates Proto3 roundtrip, and writes `.codehealth/agent-verification-receipt.json`.
 pub fn run_agent_verification(
@@ -186,13 +244,7 @@ pub fn run_agent_verification(
     spec_path: &Path,
     emit_receipt_path: Option<&Path>,
 ) -> Result<VerificationReceipt> {
-    let spec_bytes = std::fs::read(spec_path)
-        .with_context(|| format!("failed to read invariant spec {}", spec_path.display()))?;
-    let spec_str = String::from_utf8(spec_bytes.clone())
-        .with_context(|| format!("invariant spec {} is not valid UTF-8", spec_path.display()))?;
-    let spec = InvariantSpec::from_yaml_str(&spec_str)
-        .with_context(|| format!("failed to parse invariant spec {}", spec_path.display()))?;
-
+    let (spec_bytes, spec) = load_invariant_spec(spec_path)?;
     let cache_key = VerificationEngine::compute_composite_cache_key(repo_root, &spec_bytes);
     let receipt = if let Some(cached) = cache::load_receipt_cache(repo_root, &cache_key) {
         cached
@@ -210,22 +262,7 @@ pub fn run_agent_verification(
     };
 
     verify_proto_roundtrip(&receipt)?;
-
-    let default_receipt_path = repo_root
-        .join(".codehealth")
-        .join("agent-verification-receipt.json");
-    receipt
-        .write_json(&default_receipt_path)
-        .with_context(|| format!("failed to write {}", default_receipt_path.display()))?;
-
-    if let Some(extra_path) = emit_receipt_path {
-        if extra_path != default_receipt_path {
-            receipt
-                .write_json(extra_path)
-                .with_context(|| format!("failed to write {}", extra_path.display()))?;
-        }
-    }
-
+    write_receipt_files(repo_root, &receipt, emit_receipt_path)?;
     Ok(receipt)
 }
 

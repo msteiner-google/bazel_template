@@ -5,10 +5,87 @@ import {
   ApiError,
   type HealthTier,
   type MyReposResponse,
+  type RepoSnapshotView,
 } from '@polyglot/codehealth-api-client';
 import type * as echarts from 'echarts';
 import { EChartComponent } from '../components/echart.component';
 import { CodeHealthApiService } from '../services/codehealth-api.service';
+
+const SCATTER_THRESHOLD_MARKLINE: echarts.ScatterSeriesOption['markLine'] = {
+  silent: true,
+  symbol: 'none',
+  lineStyle: { type: 'dashed', color: '#64748b' },
+  data: [{ xAxis: 10 }, { yAxis: 6.5 }],
+};
+
+function computeBubbleSize(sloc: number, maxSloc: number): number {
+  const normalized = Math.sqrt(Math.max(1, sloc) / maxSloc);
+  return Math.round(14 + normalized * 34);
+}
+
+function formatScatterTooltip(params: unknown): string {
+  const item = params as { name?: string; value?: [number, number, number] };
+  const val = item.value ?? [0, 0, 0];
+  return `${item.name ?? ''}<br/>SQALE TDR: ${val[0].toFixed(2)}%<br/>ECHS: ${val[1].toFixed(2)}<br/>SLOC: ${val[2].toLocaleString()}`;
+}
+
+function tierScatterPoints(repos: RepoSnapshotView[], tier: HealthTier) {
+  return repos
+    .filter((r) => r.health_tier === tier)
+    .map((r) => ({
+      name: `${r.project_id}/${r.repo_slot}`,
+      value: [r.sqale_tdr_pct, r.echs_score, r.total_sloc],
+    }));
+}
+
+function buildScatterSeries(
+  repos: RepoSnapshotView[],
+  maxSloc: number,
+): echarts.SeriesOption[] {
+  const symbolSize = (val: number[]) => computeBubbleSize(val[2] ?? 1, maxSloc);
+  return [
+    {
+      name: 'Healthy',
+      type: 'scatter',
+      itemStyle: { color: '#059669' },
+      symbolSize,
+      data: tierScatterPoints(repos, 'healthy'),
+      markLine: SCATTER_THRESHOLD_MARKLINE,
+    },
+    {
+      name: 'Watch',
+      type: 'scatter',
+      itemStyle: { color: '#d97706' },
+      symbolSize,
+      data: tierScatterPoints(repos, 'watch'),
+    },
+    {
+      name: 'At Risk',
+      type: 'scatter',
+      itemStyle: { color: '#dc2626' },
+      symbolSize,
+      data: tierScatterPoints(repos, 'at_risk'),
+    },
+  ];
+}
+
+function buildPriorityScatterOptions(repos: RepoSnapshotView[]): echarts.EChartsOption {
+  const maxSloc = Math.max(1, ...repos.map((r) => r.total_sloc));
+  return {
+    tooltip: { trigger: 'item', formatter: formatScatterTooltip },
+    legend: { bottom: 0 },
+    grid: { left: 56, right: 28, top: 24, bottom: 52 },
+    xAxis: {
+      type: 'value',
+      name: 'SQALE TDR %',
+      nameLocation: 'middle',
+      nameGap: 28,
+      min: 0,
+    },
+    yAxis: { type: 'value', name: 'ECHS Score', min: 1, max: 10 },
+    series: buildScatterSeries(repos, maxSloc),
+  };
+}
 
 @Component({
   selector: 'ch-my-repos-view',
@@ -131,78 +208,9 @@ export class MyReposViewComponent implements OnInit {
   protected readonly error = signal<string | null>(null);
   protected readonly unauthenticated = signal(false);
 
-  protected readonly scatterOptions = computed<echarts.EChartsOption>(() => {
-    const repos = this.myRepos()?.repos ?? [];
-    const maxSloc = Math.max(1, ...repos.map((r) => r.total_sloc));
-
-    const toBubbleSize = (sloc: number): number => {
-      const normalized = Math.sqrt(Math.max(1, sloc) / maxSloc);
-      return Math.round(14 + normalized * 34);
-    };
-
-    const byTier = (tier: HealthTier) =>
-      repos
-        .filter((r) => r.health_tier === tier)
-        .map((r) => ({
-          name: `${r.project_id}/${r.repo_slot}`,
-          value: [r.sqale_tdr_pct, r.echs_score, r.total_sloc],
-        }));
-
-    return {
-      tooltip: {
-        trigger: 'item',
-        formatter: (params: unknown) => {
-          const item = params as { name?: string; value?: [number, number, number] };
-          const val = item.value ?? [0, 0, 0];
-          return `${item.name ?? ''}<br/>SQALE TDR: ${val[0].toFixed(2)}%<br/>ECHS: ${val[1].toFixed(2)}<br/>SLOC: ${val[2].toLocaleString()}`;
-        },
-      },
-      legend: { bottom: 0 },
-      grid: { left: 56, right: 28, top: 24, bottom: 52 },
-      xAxis: {
-        type: 'value',
-        name: 'SQALE TDR %',
-        nameLocation: 'middle',
-        nameGap: 28,
-        min: 0,
-      },
-      yAxis: {
-        type: 'value',
-        name: 'ECHS Score',
-        min: 1,
-        max: 10,
-      },
-      series: [
-        {
-          name: 'Healthy',
-          type: 'scatter',
-          itemStyle: { color: '#059669' },
-          symbolSize: (val: number[]) => toBubbleSize(val[2] ?? 1),
-          data: byTier('healthy'),
-          markLine: {
-            silent: true,
-            symbol: 'none',
-            lineStyle: { type: 'dashed', color: '#64748b' },
-            data: [{ xAxis: 10 }, { yAxis: 6.5 }],
-          },
-        },
-        {
-          name: 'Watch',
-          type: 'scatter',
-          itemStyle: { color: '#d97706' },
-          symbolSize: (val: number[]) => toBubbleSize(val[2] ?? 1),
-          data: byTier('watch'),
-        },
-        {
-          name: 'At Risk',
-          type: 'scatter',
-          itemStyle: { color: '#dc2626' },
-          symbolSize: (val: number[]) => toBubbleSize(val[2] ?? 1),
-          data: byTier('at_risk'),
-        },
-      ],
-    };
-  });
+  protected readonly scatterOptions = computed<echarts.EChartsOption>(() =>
+    buildPriorityScatterOptions(this.myRepos()?.repos ?? []),
+  );
 
   ngOnInit(): void {
     void this.load(false);

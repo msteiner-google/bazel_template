@@ -51,15 +51,7 @@ impl OidcAuthenticator {
             ));
         }
 
-        let jwks = match (&jwks_url, &issuer_url) {
-            (Some(url), _) => JwksCache::from_static_url(url.clone())?,
-            (None, Some(issuer)) => JwksCache::from_oidc_discovery(issuer.clone())?,
-            (None, None) => {
-                return Err(AuthError::Config(
-                    "OIDC requires either jwks_url or issuer_url".into(),
-                ));
-            }
-        };
+        let jwks = build_jwks_cache(jwks_url.as_deref(), issuer_url.as_deref())?;
 
         Ok(Self {
             issuer_url,
@@ -71,51 +63,16 @@ impl OidcAuthenticator {
             jwks,
         })
     }
-}
 
-#[async_trait]
-impl Authenticator for OidcAuthenticator {
-    fn provider(&self) -> &'static str {
-        "oidc"
-    }
-
-    async fn authenticate(
-        &self,
-        headers: &HeaderMap,
-    ) -> Result<Option<AuthenticatedUser>, AuthError> {
-        let Some(raw_auth) = headers.get(AUTHORIZATION) else {
-            return Ok(None);
-        };
-
-        let raw_auth = raw_auth.to_str().map_err(|_| {
-            AuthError::InvalidToken("Authorization header contains non-UTF-8 bytes".into())
-        })?;
-
-        let Some((scheme, token)) = raw_auth.trim().split_once(' ') else {
-            return Err(AuthError::InvalidToken(
-                "Authorization header must use Bearer scheme".into(),
-            ));
-        };
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return Err(AuthError::InvalidToken(format!(
-                "unsupported Authorization scheme '{scheme}'"
-            )));
-        }
-        let token = token.trim();
-        if token.is_empty() {
-            return Err(AuthError::InvalidToken("empty Bearer token".into()));
-        }
-
+    async fn verify_jwt(&self, token: &str) -> Result<Map<String, Value>, AuthError> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|e| AuthError::InvalidToken(format!("malformed JWT header: {e}")))?;
 
-        match header.alg {
-            Algorithm::RS256 | Algorithm::ES256 => {}
-            other => {
-                return Err(AuthError::InvalidToken(format!(
-                    "unsupported OIDC JWT algorithm: {other:?}"
-                )));
-            }
+        if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256) {
+            return Err(AuthError::InvalidToken(format!(
+                "unsupported OIDC JWT algorithm: {:?}",
+                header.alg
+            )));
         }
 
         let jwk = self
@@ -123,8 +80,9 @@ impl Authenticator for OidcAuthenticator {
             .get_jwk(header.kid.as_deref(), header.alg)
             .await?;
 
-        let decoding_key = DecodingKey::from_jwk(&jwk)
-            .map_err(|e| AuthError::InvalidToken(format!("failed to build decoding key from JWK: {e}")))?;
+        let decoding_key = DecodingKey::from_jwk(&jwk).map_err(|e| {
+            AuthError::InvalidToken(format!("failed to build decoding key from JWK: {e}"))
+        })?;
 
         let mut validation = Validation::new(header.alg);
         validation.validate_exp = true;
@@ -134,13 +92,16 @@ impl Authenticator for OidcAuthenticator {
             validation.set_issuer(&[issuer.as_str()]);
         }
 
-        let token_data = jsonwebtoken::decode::<Map<String, Value>>(token, &decoding_key, &validation)
-            .map_err(|e| AuthError::InvalidToken(format!("OIDC JWT verification failed: {e}")))?;
-        let claims = token_data.claims;
+        let token_data =
+            jsonwebtoken::decode::<Map<String, Value>>(token, &decoding_key, &validation)
+                .map_err(|e| AuthError::InvalidToken(format!("OIDC JWT verification failed: {e}")))?;
+        Ok(token_data.claims)
+    }
 
+    fn user_from_claims(&self, claims: &Map<String, Value>) -> Result<AuthenticatedUser, AuthError> {
         let raw_user_id = claims
             .get(&self.user_id_claim)
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
@@ -152,17 +113,11 @@ impl Authenticator for OidcAuthenticator {
 
         let email = claims
             .get("email")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .or_else(|| {
-                if raw_user_id.contains('@') {
-                    Some(raw_user_id.to_string())
-                } else {
-                    None
-                }
-            });
+            .or_else(|| raw_user_id.contains('@').then(|| raw_user_id.to_string()));
 
         check_allowed_domain(email.as_deref(), &self.allowed_domains)?;
 
@@ -178,11 +133,70 @@ impl Authenticator for OidcAuthenticator {
             )));
         }
 
-        Ok(Some(AuthenticatedUser {
+        Ok(AuthenticatedUser {
             user_id,
             email,
             provider: self.provider(),
-        }))
+        })
+    }
+}
+
+fn build_jwks_cache(
+    jwks_url: Option<&str>,
+    issuer_url: Option<&str>,
+) -> Result<JwksCache, AuthError> {
+    if let Some(url) = jwks_url {
+        return JwksCache::from_static_url(url.to_string());
+    }
+    if let Some(issuer) = issuer_url {
+        return JwksCache::from_oidc_discovery(issuer.to_string());
+    }
+    Err(AuthError::Config(
+        "OIDC requires either jwks_url or issuer_url".into(),
+    ))
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Result<Option<&str>, AuthError> {
+    let Some(raw_auth) = headers.get(AUTHORIZATION) else {
+        return Ok(None);
+    };
+
+    let raw_auth = raw_auth.to_str().map_err(|_| {
+        AuthError::InvalidToken("Authorization header contains non-UTF-8 bytes".into())
+    })?;
+
+    let Some((scheme, token)) = raw_auth.trim().split_once(' ') else {
+        return Err(AuthError::InvalidToken(
+            "Authorization header must use Bearer scheme".into(),
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(AuthError::InvalidToken(format!(
+            "unsupported Authorization scheme '{scheme}'"
+        )));
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(AuthError::InvalidToken("empty Bearer token".into()));
+    }
+    Ok(Some(token))
+}
+
+#[async_trait]
+impl Authenticator for OidcAuthenticator {
+    fn provider(&self) -> &'static str {
+        "oidc"
+    }
+
+    async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<AuthenticatedUser>, AuthError> {
+        let Some(token) = extract_bearer_token(headers)? else {
+            return Ok(None);
+        };
+        let claims = self.verify_jwt(token).await?;
+        self.user_from_claims(&claims).map(Some)
     }
 }
 

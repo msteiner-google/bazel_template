@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -64,20 +64,11 @@ impl BigQuerySink {
             return Err(SinkError::Config("bigquery table cannot be empty".into()));
         }
 
-        let endpoint = match endpoint_override {
-            Some(url) => {
-                let trimmed = url.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err(SinkError::Config(
-                        "bigquery endpoint_override cannot be empty when specified".into(),
-                    ));
-                }
-                trimmed
-            }
-            None => format!(
+        let endpoint = crate::resolve_endpoint_override("bigquery", endpoint_override, || {
+            format!(
                 "https://bigquery.googleapis.com/bigquery/v2/projects/{project_id}/datasets/{dataset}/tables/{table}/insertAll"
-            ),
-        };
+            )
+        })?;
 
         let client = Client::builder()
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
@@ -97,6 +88,43 @@ impl BigQuerySink {
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
+}
+
+fn build_insert_rows<'a>(records: &'a [OutboundRecord]) -> Result<Vec<InsertAllRow<'a>>, SinkError> {
+    records
+        .iter()
+        .map(|record| {
+            let json = record.json.as_ref().ok_or_else(|| {
+                SinkError::Permanent(format!(
+                    "bigquery sink requires OutboundRecord.json for record `{}`",
+                    record.idempotency_key
+                ))
+            })?;
+            Ok(InsertAllRow {
+                insert_id: &record.idempotency_key,
+                json,
+            })
+        })
+        .collect()
+}
+
+fn check_insert_errors(body: &str) -> Result<(), SinkError> {
+    if body.trim().is_empty() {
+        return Ok(());
+    }
+    let parsed: InsertAllResponse = serde_json::from_str(body).map_err(|e| {
+        SinkError::Transient(format!(
+            "failed to parse bigquery insertAll response JSON: {e}"
+        ))
+    })?;
+    if !parsed.insert_errors.is_empty() {
+        let details = serde_json::to_string(&parsed.insert_errors)
+            .unwrap_or_else(|_| "unknown insertErrors".to_string());
+        return Err(SinkError::Transient(format!(
+            "bigquery insertErrors: {details}"
+        )));
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -138,20 +166,7 @@ impl RecordSink for BigQuerySink {
             return Ok(Vec::new());
         }
 
-        let mut rows = Vec::with_capacity(records.len());
-        for record in records {
-            let json = record.json.as_ref().ok_or_else(|| {
-                SinkError::Permanent(format!(
-                    "bigquery sink requires OutboundRecord.json for record `{}`",
-                    record.idempotency_key
-                ))
-            })?;
-            rows.push(InsertAllRow {
-                insert_id: &record.idempotency_key,
-                json,
-            });
-        }
-
+        let rows = build_insert_rows(records)?;
         let token = self.auth.access_token().await?;
         let resp = self
             .client
@@ -168,45 +183,18 @@ impl RecordSink for BigQuerySink {
             .await
             .map_err(|e| SinkError::Transient(format!("failed to read bigquery response: {e}")))?;
 
-        if status.is_success() {
-            if !body.trim().is_empty() {
-                let parsed: InsertAllResponse = serde_json::from_str(&body).map_err(|e| {
-                    SinkError::Transient(format!(
-                        "failed to parse bigquery insertAll response JSON: {e}"
-                    ))
-                })?;
-                if !parsed.insert_errors.is_empty() {
-                    let details = serde_json::to_string(&parsed.insert_errors)
-                        .unwrap_or_else(|_| "unknown insertErrors".to_string());
-                    return Err(SinkError::Transient(format!(
-                        "bigquery insertErrors: {details}"
-                    )));
-                }
-            }
-
-            let receipts = records
-                .iter()
-                .map(|r| PublishReceipt {
-                    kind: self.kind(),
-                    idempotency_key: r.idempotency_key.clone(),
-                    remote_id: Some(r.idempotency_key.clone()),
-                })
-                .collect();
-            return Ok(receipts);
+        if !status.is_success() {
+            return Err(crate::classify_http_error("bigquery", status, &body));
         }
 
-        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            return Err(SinkError::Transient(format!(
-                "bigquery HTTP {status}: {body}"
-            )));
-        }
-
-        if status.is_client_error() {
-            return Err(SinkError::Permanent(format!(
-                "bigquery HTTP {status}: {body}"
-            )));
-        }
-
-        Err(SinkError::Http(format!("bigquery HTTP {status}: {body}")))
+        check_insert_errors(&body)?;
+        Ok(records
+            .iter()
+            .map(|r| PublishReceipt {
+                kind: self.kind(),
+                idempotency_key: r.idempotency_key.clone(),
+                remote_id: Some(r.idempotency_key.clone()),
+            })
+            .collect())
     }
 }
