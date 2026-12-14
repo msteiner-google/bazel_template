@@ -5,6 +5,11 @@ ts/apps/angular_client/.angular
 ts/apps/angular_client/dist
 ts/libs/api-client/node_modules
 ts/libs/api-client/dist
+ts/libs/codehealth/api-client/node_modules
+ts/libs/codehealth/api-client/dist
+ts/apps/codehealth/dashboard/node_modules
+ts/apps/codehealth/dashboard/.angular
+ts/apps/codehealth/dashboard/dist
 rust/target
 target
 .venv

@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+package codehealth.v1;
+
+message OrgContributor {
+  // Bare organization user slug matching ^[a-z0-9][a-z0-9._-]{0,127}$ (never a raw email).
+  string user_id = 1;
+  // Sorted, deduplicated ISO Monday DATE strings (YYYY-MM-DD).
+  repeated string active_weeks = 2;
+}
+
+message CodeHealthMetrics {
+  // Metadata (6)
+  string schema_version = 1;                  // "1.0"
+  string captured_at = 2;                     // UTC ISO-8601 timestamp
+  string project_id = 3;                      // ^[a-z0-9][a-z0-9_-]{0,127}$
+  string repo_slot = 4;                       // ^[a-z0-9][a-z0-9_-]{0,127}$
+  string scope_mode = 5;                      // "scoped_paths_only" | "full_repo_agg"
+  string analyzer_version = 6;                // semver
+
+  // Executive rollups (5)
+  int64 total_sloc = 7;
+  double echs_score = 8;                      // 1.0..10.0
+  double ai_friendliness_score = 9;           // 1.0..10.0
+  double sqale_tdr_pct = 10;                  // 0.0..100.0
+  int64 remediation_minutes = 11;
+
+  // M1-M14 flat numeric metrics (31)
+  double ccog_high_risk_pct = 12;             // M1: 0..100
+  double ccog_very_high_pct = 13;             // M1: 0..100
+  double unit_size_high_risk_pct = 14;        // M2: 0..100
+  double mccabe_high_risk_pct = 15;           // M2: 0..100
+  double clone_density_pct = 16;              // M3: 0..100
+  double move_to_add_ratio = 17;              // M4: >= 0
+  double dead_symbol_pct = 18;                // M4: 0..100
+  double short_term_churn_14d_pct = 19;       // M5: 0..100
+  int64 red_hotspot_count = 20;               // M6: >= 0
+  double red_hotspot_sloc_pct = 21;           // M6: 0..100
+  double propagation_cost_pct = 22;           // M7: 0..100
+  int64 cyclic_component_count = 23;          // M7: >= 0
+  double temporal_coupling_pct = 24;          // M8: 0..100
+  double ai_authored_commit_pct = 25;         // 0..100
+  optional double branch_coverage_pct = 26;   // M10: 0..100
+  double assertion_density_100loc = 27;       // M10: >= 0
+  optional double mutation_score_pct = 28;    // M10 (v1.1): 0..100, unset in v1
+  optional double sast_high_per_kloc = 29;    // M11: >= 0, unset if no scanner
+  int64 secrets_count = 30;                   // M11: >= 0
+  double satd_per_kloc = 31;                  // M12: >= 0
+  int64 agent_stub_count = 32;                // M12: >= 0
+  int64 hallucinated_pkg_count = 33;          // M9: >= 0
+  int64 osv_vuln_count = 34;                  // M9: >= 0
+  int64 restricted_license_count = 35;        // M9: >= 0
+  optional double agent_eval_coverage_pct = 36; // M12: 0..100
+  optional double type_suppression_per_kloc = 37; // M13: >= 0, unset if no Py/TS
+  int64 silent_failure_count = 38;            // M13: >= 0
+  int64 p50_change_size_loc = 39;             // M14: >= 0
+  double large_change_pct = 40;               // M14: 0..100
+  double test_cochange_pct = 41;              // M14: 0..100
+  double top1_author_share_90d_pct = 42;      // M14: 0..100
+
+  // Org-scoped contributors & bounded prescriptive text (5)
+  repeated OrgContributor contributors = 43;
+  optional string short_summary = 44;         // <= 280 chars
+  optional string findings_summary = 45;      // <= 8192 chars
+  bool handoff_override = 46;                 // default false
+  optional string handoff_override_rationale = 47; // <= 1024 chars, required iff handoff_override
+
+  // Phase B: Agent control-flow verification & TCB audit metrics (4, optional; never traces or raw specs)
+  optional int64 agent_claims_proven_count = 48;       // >= 0
+  optional int64 agent_claims_violated_count = 49;     // >= 0
+  optional int64 agent_tcb_violation_count = 50;       // >= 0
+  optional double agent_guard_mutation_score_pct = 51; // 0..100
+}

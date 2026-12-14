@@ -12,13 +12,20 @@ bazel/
   oci/                        # oci_service_image macro, registry presets, string_flag coordinates
   proto/                      # js_proto_toolchain (@bufbuild/protoc-gen-es) + ts_proto_bundle macro
 docs/                         # Architecture and packaging guides (CLI packaging, Protobuf codegen)
+infra/terraform/codehealth/   # Optional GCP Terraform IaC + BigQuery raw tables & Authorized Views
 projects/                     # Prescriptive project design docs targeting this template
+skills/codehealth/            # Agent skill for /codehealth setup, doctor, audit, verify, publish
 proto/                        # Canonical Proto3 contracts compiled to Rust, Python, and TypeScript
   greeter/v1/                 # Reference .proto + Rust/Python/TS codegen tests
+  codehealth/v1/              # report.proto (CodeHealthMetrics) + receipt.proto (VerificationReceipt)
 rust/
   Cargo.toml / Cargo.lock     # Rust workspace manifest & lockfile (read by crate_universe)
   libs/greeter/               # Custom Rust crate (rust_library + rust_test)
+  libs/platform/              # Domain-agnostic platform crates (ZERO codehealth deps): sinks, ingest, query, auth, verify (static @z3)
+  libs/codehealth/            # CodeHealth domain crates: schema, sources, analyzer (9 tree-sitter .scm packs)
+  tools/codehealth/           # Standalone `codehealth` CLI (static Z3 embedded, 9 subcommands)
   services/axum_server/       # Rust Axum HTTP server + Distroless OCI image
+  services/codehealth/        # Thin Distroless Rust services: ingestor + dashboard BFF (serving Angular SPA)
 python/
   requirements.in             # Direct PyPI dependencies
   requirements_lock.txt       # Universal hashed lockfile (read by rules_python pip.parse)
@@ -29,7 +36,9 @@ ts/
   pnpm-workspace.yaml         # JS/TS workspace globs & lifecycle-hook allowlist
   pnpm-lock.yaml              # Pinned npm lockfile (translated by aspect_rules_js)
   libs/api-client/            # Shared TS package @polyglot/api-client (ts_project + npm_package + js_test)
+  libs/codehealth/api-client/ # @polyglot/codehealth-api-client (ts_proto_bundle + safe Markdown AST + Handoff Gate)
   apps/angular_client/        # Angular 22 SPA consuming @polyglot/api-client + Nginx OCI image
+  apps/codehealth/dashboard/  # CodeHealth Angular 22 + ECharts 6 SPA (:dist, :serve, :static_layer)
 ```
 
 ## Core Commands

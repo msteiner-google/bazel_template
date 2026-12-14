@@ -12,21 +12,34 @@ Bazel 9 (Bzlmod) polyglot monorepo supporting **Rust**, **Python**, **TypeScript
 │   ├── oci/                          # Reusable OCI image + multi-registry push macros
 │   └── proto/                        # JS/TS Protobuf toolchain + ts_proto_bundle macro
 ├── docs/                             # Design and packaging guides
+├── infra/terraform/codehealth/       # Parameterized GCP Terraform IaC + BigQuery SQL & Authorized Views
 ├── projects/                         # Prescriptive project design docs
+├── skills/codehealth/                # Agent skill & reference playbooks (/codehealth setup/audit/verify/publish)
 ├── proto/
-│   └── greeter/v1/                   # Canonical Proto3 contract -> Rust, Python, and TS codegen
+│   ├── greeter/v1/                   # Starter Proto3 contract -> Rust, Python, and TS codegen
+│   └── codehealth/v1/                # Canonical CodeHealthMetrics & VerificationReceipt Proto3 contracts
 ├── rust/
 │   ├── Cargo.toml / Cargo.lock       # Rust workspace manifest & lockfile
-│   ├── libs/greeter/                 # Custom Rust crate (called by Axum server)
-│   └── services/axum_server/         # Rust Axum HTTP server + OCI image
+│   ├── libs/
+│   │   ├── greeter/                  # Starter Rust crate
+│   │   ├── platform/                 # Reusable domain-agnostic platform crates (sinks, ingest, query, auth, verify+Z3)
+│   │   └── codehealth/               # CodeHealth domain crates (schema, sources, analyzer with 9 tree-sitter packs)
+│   ├── tools/codehealth/             # Standalone `codehealth` CLI (static Z3 embedded, 9 subcommands)
+│   └── services/
+│       ├── axum_server/              # Starter Rust Axum HTTP server + OCI image
+│       └── codehealth/               # Thin Distroless Rust services (ingestor, dashboard BFF + Angular SPA)
 ├── python/
 │   ├── requirements.in / _lock.txt   # Pip/uv requirements & pinned hashed lockfile
 │   ├── libs/greeter/                 # Custom Python module (called by FastAPI server)
 │   └── services/fastapi_server/      # Python FastAPI HTTP server + OCI image
 └── ts/
     ├── package.json / pnpm-lock.yaml # JS/TS workspace manifests & lockfile
-    ├── libs/api-client/              # Shared TypeScript library (@polyglot/api-client)
-    └── apps/angular_client/          # Angular 22 SPA + Nginx OCI image
+    ├── libs/
+    │   ├── api-client/               # Starter TypeScript library (@polyglot/api-client)
+    │   └── codehealth/api-client/    # CodeHealth TS client (@polyglot/codehealth-api-client) + ts_proto_bundle
+    └── apps/
+        ├── angular_client/           # Starter Angular 22 SPA + Nginx OCI image
+        └── codehealth/dashboard/     # CodeHealth Angular 22 + ECharts 6 SPA (bundled into Rust dashboard image)
 ```
 
 ## Build and Test

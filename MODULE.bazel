@@ -9,8 +9,17 @@ bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "protobuf", version = "33.4")
 bazel_dep(name = "rules_multirun", version = "0.14.0")
+bazel_dep(name = "rules_foreign_cc", version = "0.17.0")
 bazel_dep(name = "rules_pkg", version = "1.4.0")
 bazel_dep(name = "rules_proto", version = "7.1.0")
+bazel_dep(name = "z3", version = "5.3.1")
+# Work around BCR z3@5.3.1 source.json strip_prefix mismatch against PyPI sdist
+archive_override(
+    module_name = "z3",
+    integrity = "sha256-wAcIndjZIpjSp9FBBbFOjd37tUAGLORxwxEeB0Ht2No=",
+    strip_prefix = "z3-z3-5.3.1",
+    urls = ["https://github.com/Z3Prover/z3/archive/refs/tags/z3-5.3.1.tar.gz"],
+)
 
 # -----------------------------------------------------------------------------
 # Rust (rules_rust + crate_universe + rules_rust_prost)
@@ -74,7 +83,9 @@ npm.npm_translate_lock(
         "//ts:package.json",
         "//ts:pnpm-workspace.yaml",
         "//ts/apps/angular_client:package.json",
+        "//ts/apps/codehealth/dashboard:package.json",
         "//ts/libs/api-client:package.json",
+        "//ts/libs/codehealth/api-client:package.json",
     ],
     pnpm_lock = "//ts:pnpm-lock.yaml",
     verify_node_modules_ignored = "//:.bazelignore",

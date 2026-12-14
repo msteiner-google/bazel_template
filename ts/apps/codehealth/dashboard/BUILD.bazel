@@ -1,0 +1,68 @@
+load("@npm//:defs.bzl", "npm_link_all_packages")
+load("@npm//ts/apps/codehealth/dashboard:@angular/cli/package_json.bzl", ng_bin = "bin")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+
+exports_files(["package.json"])
+
+npm_link_all_packages(name = "node_modules")
+
+_APP_DEPS = [
+    ":node_modules/@angular/build",
+    ":node_modules/@angular/cli",
+    ":node_modules/@angular/common",
+    ":node_modules/@angular/compiler",
+    ":node_modules/@angular/compiler-cli",
+    ":node_modules/@angular/core",
+    ":node_modules/@angular/forms",
+    ":node_modules/@angular/platform-browser",
+    ":node_modules/@angular/router",
+    ":node_modules/@bufbuild/protobuf",
+    ":node_modules/@polyglot/codehealth-api-client",
+    ":node_modules/echarts",
+    ":node_modules/rxjs",
+    ":node_modules/tslib",
+    ":node_modules/typescript",
+    ":node_modules/zone.js",
+    ":node_modules/zrender",
+]
+
+_APP_SRCS = [
+    "angular.json",
+    "package.json",
+    "proxy.conf.json",
+    "tsconfig.app.json",
+    "tsconfig.json",
+] + glob(["src/**/*"])
+
+ng_bin.ng(
+    name = "dist",
+    srcs = _APP_SRCS + _APP_DEPS,
+    args = [
+        "build",
+        "--configuration=production",
+        "--output-path=dist/codehealth-dashboard",
+    ],
+    chdir = package_name(),
+    out_dirs = ["dist/codehealth-dashboard/browser"],
+    visibility = ["//visibility:public"],
+)
+
+ng_bin.ng_binary(
+    name = "serve",
+    args = [
+        "serve",
+        "--host=0.0.0.0",
+        "--port=4200",
+        "--proxy-config=proxy.conf.json",
+    ],
+    chdir = package_name(),
+    data = _APP_SRCS + _APP_DEPS,
+)
+
+pkg_tar(
+    name = "static_layer",
+    srcs = [":dist"],
+    package_dir = "/app/static",
+    strip_prefix = "dist/codehealth-dashboard/browser",
+    visibility = ["//visibility:public"],
+)

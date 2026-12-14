@@ -1,0 +1,27 @@
+[package]
+name = "platform_ingest"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+ingest-kafka = []
+ingest-pubsub-pull = []
+
+[dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tower = { workspace = true }

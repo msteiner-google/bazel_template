@@ -1,0 +1,33 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "sources",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "codehealth_sources",
+    edition = "2024",
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rust/libs/codehealth/schema",
+        "//rust/libs/platform/query",
+        "@crates//:chrono",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tracing",
+    ],
+)
+
+rust_test(
+    name = "sources_test",
+    size = "small",
+    crate = ":sources",
+    deps = [
+        "@crates//:tempfile",
+    ],
+)

@@ -1,0 +1,10 @@
+project_id           = "my-gcp-project"
+region               = "us-central1"
+bq_location          = "US"
+dataset_prefix       = "codehealth"
+team_group_email     = "engineering@example.com"
+allowed_auth_domains = ["example.com"]
+ingestor_image       = "us-central1-docker.pkg.dev/my-gcp-project/codehealth/codehealth-ingestor:latest"
+dashboard_image      = "us-central1-docker.pkg.dev/my-gcp-project/codehealth/codehealth-dashboard:latest"
+auth_provider        = "iap"
+iap_audience         = "/projects/123456789/global/backendServices/987654321"

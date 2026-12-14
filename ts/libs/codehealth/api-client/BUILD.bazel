@@ -1,0 +1,87 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
+load("@aspect_rules_js//npm:defs.bzl", "npm_package")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
+load("@npm//:defs.bzl", "npm_link_all_packages")
+load("//bazel/proto:defs.bzl", "ts_proto_bundle")
+
+exports_files(["package.json"])
+
+npm_link_all_packages(name = "node_modules")
+
+ts_proto_bundle(
+    name = "report_proto_js",
+    out = "dist/proto/report",
+    proto = "//proto/codehealth/v1:report_js_proto",
+    root_paths = ["proto/codehealth/v1"],
+    runtime = ":node_modules/@bufbuild/protobuf",
+)
+
+ts_proto_bundle(
+    name = "receipt_proto_js",
+    out = "dist/proto/receipt",
+    proto = "//proto/codehealth/v1:receipt_js_proto",
+    root_paths = ["proto/codehealth/v1"],
+    runtime = ":node_modules/@bufbuild/protobuf",
+)
+
+ts_project(
+    name = "lib",
+    srcs = ["src/index.ts"],
+    declaration = True,
+    out_dir = "dist",
+    root_dir = "src",
+    source_map = True,
+    transpiler = "tsc",
+    tsconfig = ":tsconfig.json",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":node_modules/@bufbuild/protobuf",
+        ":node_modules/@types/node",
+        ":receipt_proto_js",
+        ":report_proto_js",
+    ],
+)
+
+npm_package(
+    name = "pkg",
+    srcs = [
+        "package.json",
+        ":lib",
+        ":receipt_proto_js",
+        ":report_proto_js",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+ts_project(
+    name = "test_lib",
+    srcs = ["src/index.test.ts"],
+    declaration = True,
+    out_dir = "dist",
+    root_dir = "src",
+    source_map = True,
+    transpiler = "tsc",
+    tsconfig = ":tsconfig.json",
+    deps = [
+        ":lib",
+        ":node_modules/@bufbuild/protobuf",
+        ":node_modules/@types/node",
+        ":receipt_proto_js",
+        ":report_proto_js",
+    ],
+)
+
+js_test(
+    name = "api_client_test",
+    size = "small",
+    args = ["--test"],
+    data = [
+        "package.json",
+        ":lib",
+        ":node_modules/@bufbuild/protobuf",
+        ":receipt_proto_js",
+        ":report_proto_js",
+        ":test_lib",
+    ],
+    entry_point = "dist/index.test.js",
+)

@@ -1,0 +1,77 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
+load("@protobuf//bazel:py_proto_library.bzl", "py_proto_library")
+load("@rules_python//python:defs.bzl", "py_test")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@rules_rust_prost//:defs.bzl", "rust_prost_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "receipt.proto",
+    "report.proto",
+])
+
+proto_library(
+    name = "report_proto",
+    srcs = ["report.proto"],
+)
+
+rust_prost_library(
+    name = "report_rust_proto",
+    proto = ":report_proto",
+)
+
+py_proto_library(
+    name = "report_py_proto",
+    deps = [":report_proto"],
+)
+
+js_library(
+    name = "report_js_proto",
+    deps = [":report_proto"],
+)
+
+py_test(
+    name = "report_py_proto_test",
+    size = "small",
+    srcs = ["report_py_proto_test.py"],
+    main = "report_py_proto_test.py",
+    deps = [":report_py_proto"],
+)
+
+proto_library(
+    name = "receipt_proto",
+    srcs = ["receipt.proto"],
+)
+
+rust_prost_library(
+    name = "receipt_rust_proto",
+    proto = ":receipt_proto",
+)
+
+py_proto_library(
+    name = "receipt_py_proto",
+    deps = [":receipt_proto"],
+)
+
+js_library(
+    name = "receipt_js_proto",
+    deps = [":receipt_proto"],
+)
+
+rust_test(
+    name = "receipt_rust_proto_test",
+    size = "small",
+    srcs = ["receipt_proto_test.rs"],
+    edition = "2024",
+    deps = [":receipt_rust_proto"],
+)
+
+py_test(
+    name = "receipt_py_proto_test",
+    size = "small",
+    srcs = ["receipt_proto_test.py"],
+    main = "receipt_proto_test.py",
+    deps = [":receipt_py_proto"],
+)

@@ -1,0 +1,60 @@
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+load("//bazel/oci:container.bzl", "oci_service_image")
+
+exports_files(["Cargo.toml"])
+
+rust_binary(
+    name = "codehealth_ingestor",
+    srcs = glob(["src/**/*.rs"]),
+    edition = "2024",
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rust/libs/codehealth/schema",
+        "//rust/libs/platform/ingest",
+        "//rust/libs/platform/sinks",
+        "@crates//:anyhow",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_yaml",
+        "@crates//:tokio",
+        "@crates//:tokio-util",
+        "@crates//:tower-http",
+        "@crates//:tracing",
+        "@crates//:tracing-subscriber",
+    ],
+)
+
+rust_test(
+    name = "ingestor_test",
+    size = "small",
+    crate = ":codehealth_ingestor",
+    deps = [
+        "@crates//:base64",
+        "@crates//:tempfile",
+        "@crates//:tower",
+    ],
+)
+
+pkg_tar(
+    name = "app_layer",
+    srcs = [":codehealth_ingestor"],
+    package_dir = "/app",
+)
+
+oci_service_image(
+    name = "image",
+    base = "@distroless_cc",
+    entrypoint = ["/app/codehealth_ingestor"],
+    env = {
+        "HOST": "0.0.0.0",
+        "PORT": "8080",
+    },
+    exposed_ports = ["8080/tcp"],
+    image_name = "codehealth-ingestor",
+    tars = [":app_layer"],
+)

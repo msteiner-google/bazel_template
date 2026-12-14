@@ -1,0 +1,84 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "analyzer",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = glob(["queries/*.scm"]),
+    crate_name = "codehealth_analyzer",
+    edition = "2024",
+    version = "0.1.0",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//proto/codehealth/v1:receipt_rust_proto",
+        "//rust/libs/codehealth/schema",
+        "//rust/libs/platform/sinks",
+        "//rust/libs/platform/verify",
+        "@crates//:anyhow",
+        "@crates//:chrono",
+        "@crates//:globset",
+        "@crates//:hex",
+        "@crates//:hmac",
+        "@crates//:rayon",
+        "@crates//:regex",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_yaml",
+        "@crates//:sha2",
+        "@crates//:streaming-iterator",
+        "@crates//:thiserror",
+        "@crates//:tree-sitter",
+        "@crates//:tree-sitter-cpp",
+        "@crates//:tree-sitter-go",
+        "@crates//:tree-sitter-hcl",
+        "@crates//:tree-sitter-java",
+        "@crates//:tree-sitter-javascript",
+        "@crates//:tree-sitter-kotlin-ng",
+        "@crates//:tree-sitter-python",
+        "@crates//:tree-sitter-rust",
+        "@crates//:tree-sitter-typescript",
+        "@crates//:walkdir",
+        "@rules_rust_prost//private/3rdparty/crates:prost",
+    ],
+)
+
+rust_test(
+    name = "analyzer_test",
+    size = "small",
+    crate = ":analyzer",
+    rustc_flags = select({
+        "@platforms//os:linux": [
+            "-Clink-arg=-lstdc++",
+            "-Clink-arg=-lpthread",
+            "-Clink-arg=-lc",
+        ],
+        "@platforms//os:osx": ["-Clink-arg=-lc++"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "@crates//:tempfile",
+    ],
+)
+
+rust_test(
+    name = "golden_parity_test",
+    size = "small",
+    srcs = ["tests/golden_parity_test.rs"],
+    data = glob(["tests/golden/**/*"]),
+    edition = "2024",
+    rustc_flags = select({
+        "@platforms//os:linux": [
+            "-Clink-arg=-lstdc++",
+            "-Clink-arg=-lpthread",
+            "-Clink-arg=-lc",
+        ],
+        "@platforms//os:osx": ["-Clink-arg=-lc++"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":analyzer",
+        "//rust/libs/codehealth/schema",
+        "@crates//:tempfile",
+    ],
+)

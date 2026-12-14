@@ -1,0 +1,45 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "verify",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "platform_verify",
+    edition = "2024",
+    rustc_flags = select({
+        "@platforms//os:linux": ["-Clink-arg=-lstdc++"],
+        "@platforms//os:osx": ["-Clink-arg=-lc++"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:globset",
+        "@crates//:hex",
+        "@crates//:regex",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_yaml",
+        "@crates//:sha2",
+        "@crates//:thiserror",
+        "@crates//:tree-sitter",
+        "@crates//:tree-sitter-go",
+        "@crates//:tree-sitter-java",
+        "@crates//:tree-sitter-javascript",
+        "@crates//:tree-sitter-python",
+        "@crates//:tree-sitter-typescript",
+        "@crates//:walkdir",
+    ],
+    link_deps = [
+        "@z3//:z3_static",
+    ],
+)
+
+rust_test(
+    name = "verify_test",
+    size = "small",
+    crate = ":verify",
+    deps = [
+        "@crates//:tempfile",
+    ],
+)

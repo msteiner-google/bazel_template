@@ -1,0 +1,60 @@
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+load("//bazel/oci:container.bzl", "oci_service_image")
+
+exports_files(["Cargo.toml"])
+
+rust_binary(
+    name = "codehealth_dashboard",
+    srcs = glob(["src/**/*.rs"]),
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rust/libs/codehealth/sources",
+        "//rust/libs/platform/auth",
+        "//rust/libs/platform/query",
+        "@crates//:anyhow",
+        "@crates//:axum",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_yaml",
+        "@crates//:tokio",
+        "@crates//:tower-http",
+        "@crates//:tracing",
+        "@crates//:tracing-subscriber",
+    ],
+)
+
+rust_test(
+    name = "dashboard_test",
+    size = "small",
+    crate = ":codehealth_dashboard",
+    deps = [
+        "//rust/libs/codehealth/schema",
+        "@crates//:tempfile",
+        "@crates//:tower",
+    ],
+)
+
+pkg_tar(
+    name = "app_layer",
+    srcs = [":codehealth_dashboard"],
+    package_dir = "/app",
+)
+
+oci_service_image(
+    name = "image",
+    base = "@distroless_cc",
+    entrypoint = ["/app/codehealth_dashboard"],
+    env = {
+        "HOST": "0.0.0.0",
+        "PORT": "8080",
+        "STATIC_DIR": "/app/static",
+    },
+    exposed_ports = ["8080/tcp"],
+    image_name = "codehealth-dashboard",
+    tars = [
+        ":app_layer",
+        "//ts/apps/codehealth/dashboard:static_layer",
+    ],
+)

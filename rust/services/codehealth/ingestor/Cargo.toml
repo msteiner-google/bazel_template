@@ -1,0 +1,28 @@
+[package]
+name = "codehealth_ingestor"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "codehealth_ingestor"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+codehealth_schema = { path = "../../../libs/codehealth/schema", version = "0.1.0" }
+platform_ingest = { path = "../../../libs/platform/ingest", version = "0.1.0" }
+platform_sinks = { path = "../../../libs/platform/sinks", version = "0.1.0" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tower = { workspace = true }

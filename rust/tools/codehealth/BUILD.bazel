@@ -1,0 +1,57 @@
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+_COMMON_DEPS = [
+    "//rust/libs/codehealth/analyzer",
+    "//rust/libs/codehealth/schema",
+    "//rust/libs/platform/sinks",
+    "//rust/libs/platform/verify",
+    "@crates//:anyhow",
+    "@crates//:chrono",
+    "@crates//:clap",
+    "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:serde_yaml",
+    "@crates//:tokio",
+    "@crates//:uuid",
+]
+
+_LINK_FLAGS = select({
+    "@platforms//os:linux": [
+        "-Clink-arg=-lstdc++",
+        "-Clink-arg=-lpthread",
+        "-Clink-arg=-lc",
+    ],
+    "@platforms//os:osx": ["-Clink-arg=-lc++"],
+    "//conditions:default": [],
+})
+
+rust_binary(
+    name = "codehealth",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    rustc_flags = _LINK_FLAGS,
+    version = "0.1.0",
+    visibility = ["//visibility:public"],
+    deps = _COMMON_DEPS,
+)
+
+rust_test(
+    name = "cli_test",
+    size = "small",
+    crate = ":codehealth",
+    rustc_flags = _LINK_FLAGS,
+    deps = [
+        "@crates//:tempfile",
+    ],
+)
+
+pkg_tar(
+    name = "release_tar",
+    srcs = [":codehealth"],
+    extension = "tar.gz",
+    package_dir = "/bin",
+    visibility = ["//visibility:public"],
+)

@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package codehealth.v1;
+
+enum VerificationStatus {
+  VERIFICATION_STATUS_UNSPECIFIED = 0;
+  PROVEN = 1;
+  PROVEN_WITH_ASSUMPTIONS = 2;
+  VIOLATED = 3;
+  TAINTED = 4;
+  SKIPPED = 5;
+}
+
+message ProvenClaim {
+  string claim = 1;           // e.g. "at_most_one_refund_per_turn"
+  string solver = 2;          // e.g. "z3-5.3.1-static"
+  string method = 3;          // "p_invariant" (unbounded) | "bmc(k=16)" (bounded) | "static_dsm"
+  string scope = 4;           // e.g. "free-choice xor, 2 concurrent arrivals"
+}
+
+message ViolatedClaim {
+  string claim = 1;
+  string reason = 2;
+  // Local-only Z3 counterexample firing trace (never exported to telemetry sinks).
+  repeated string counterexample_trace = 3;
+}
+
+message BoundaryViolation {
+  string source_file = 1;
+  string imported_target = 2;
+  int32 line = 3;
+}
+
+message VerificationReceipt {
+  string schema_version = 1;               // "1.0"
+  string policy_name = 2;                  // From --spec policy_name
+  string commit_sha = 3;                   // Local git HEAD (never exported to telemetry sinks)
+  string framework = 4;                    // adk_python | adk_java | adk_go | adk_ts | langgraph_py | langgraph_ts | langchain_py | langchain_ts
+  string framework_version = 5;
+  string verifier_version = 6;
+  VerificationStatus status = 7;
+  bool tainted = 8;
+  repeated ProvenClaim proven = 9;
+  repeated ViolatedClaim violated = 10;
+  repeated string assumed = 11;
+  repeated string unverified = 12;
+  repeated string taint_flags = 13;        // e.g. "unexecuted_model", "dynamic_routing", "dynamic_route_target", "opaque_internal_concurrency", "opaque_custom_node", "untested_assumed_guard", "approximated_nodes"
+  repeated BoundaryViolation boundary_violations = 14;
+  optional double guard_mutation_score_pct = 15; // % of mutants rejected (0..100)
+  optional bool trace_conformance_passed = 16;   // true when runtime traces conform to verified Petri IR
+}

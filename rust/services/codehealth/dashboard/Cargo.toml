@@ -1,0 +1,26 @@
+[package]
+name = "codehealth_dashboard"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "codehealth_dashboard"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+codehealth_sources = { path = "../../../libs/codehealth/sources", version = "0.1.0" }
+platform_auth = { path = "../../../libs/platform/auth", version = "0.1.0" }
+platform_query = { path = "../../../libs/platform/query", version = "0.1.0" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tower = { workspace = true }

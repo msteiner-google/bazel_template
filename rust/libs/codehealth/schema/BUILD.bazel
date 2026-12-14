@@ -1,0 +1,44 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "schema",
+    srcs = ["src/lib.rs"],
+    crate_name = "codehealth_schema",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//proto/codehealth/v1:receipt_rust_proto",
+        "//proto/codehealth/v1:report_rust_proto",
+        "//rust/libs/platform/sinks",
+        "@crates//:chrono",
+        "@crates//:regex",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:thiserror",
+        "@rules_rust_prost//private/3rdparty/crates:prost",
+    ],
+)
+
+rust_test(
+    name = "schema_test",
+    size = "small",
+    crate = ":schema",
+)
+
+rust_test(
+    name = "cross_layer_contract_test",
+    size = "small",
+    srcs = ["tests/cross_layer_contract_test.rs"],
+    data = [
+        "//infra/terraform/codehealth:contract_files",
+        "//proto/codehealth/v1:report.proto",
+    ],
+    edition = "2024",
+    deps = [
+        ":schema",
+        "@crates//:regex",
+        "@crates//:serde_json",
+    ],
+)

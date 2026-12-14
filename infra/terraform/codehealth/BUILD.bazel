@@ -1,0 +1,12 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "contract_files",
+    srcs = [
+        "bigquery.tf",
+        "sql/repo_snapshots.sql",
+        "sql/v_my_repos.sql",
+        "sql/v_project_daily.sql",
+        "sql/v_project_latest.sql",
+    ],
+)
